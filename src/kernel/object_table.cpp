@@ -155,14 +155,12 @@ X_HANDLE ObjectTable::Translate(X_HANDLE handle) const {
   if (handle == 0xFFFFFFFF) {
     return 0;
   }
-  if (handle == 0xFFFFFFFE) {
-    return KernelThread::IsInThread() ? KernelThread::GetCurrentThreadHandle() : 0;
-  }
+  if (handle == 0xFFFFFFFE) return 0; // never a real handle slot
   return handle;
 }
 
 ObjectTable::Slot* ObjectTable::FindSlot(X_HANDLE handle) {
-  if (handle < kHandleBase) {
+  if (handle < kHandleBase || (handle & 3)) {
     return nullptr;
   }
   const u32 index = GetHandleSlot(handle);
@@ -271,6 +269,11 @@ Result<X_HANDLE> ObjectTable::AddWithBlock(std::unique_ptr<KernelObject> object,
 }
 
 Result<X_HANDLE> ObjectTable::Duplicate(X_HANDLE handle) {
+  if (handle == 0xFFFFFFFE) {
+    auto current=Get(handle);
+    if (!current) return Err<X_HANDLE>(StatusError(X_STATUS_INVALID_HANDLE));
+    return Open(current);
+  }
   handle = Translate(handle);
   std::unique_lock lock(mutex_);
   Slot* source = FindSlot(handle);
@@ -381,6 +384,15 @@ ObjectPin ObjectTable::GetByAddress(u32 address) {
 }
 
 ObjectPin ObjectTable::Get(X_HANDLE handle) {
+  if (handle == 0xFFFFFFFE) {
+    if (!KernelThread::IsInThread()) return {};
+    auto* current=KernelThread::GetCallingThread();
+    if (!current || &current->GetRuntime()!=owner_) return {};
+    // The guest thread holds its own object reference until exit, even
+    // when every user-visible handle (or the pointer-returning creation
+    // handle) has been closed. Numeric handle slots can be reused.
+    return GetByAddress(current->GetGuestObject());
+  }
   handle = Translate(handle);
   if (!handle) {
     return {};

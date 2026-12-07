@@ -106,7 +106,8 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
    * @param host_fn The function the worker runs. Its result is the exit code.
    */
   KernelThread(TitleRuntime& runtime, u32 stack_size, u32 creation_flags,
-               rex::MoveOnlyFunction<int()> host_fn);
+               rex::MoveOnlyFunction<int()> host_fn, u32 process = 0,
+               bool guest_thread = false);
   /** Frees the host thread, the scratch block, the stack, the PCR and the kernel thread block. */
   ~KernelThread();
 

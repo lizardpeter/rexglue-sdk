@@ -128,7 +128,8 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   void EndDPCImpersonation(X_KPCR& pcr, const DPCImpersonationScope& scope);
   std::optional<QueuedDPC> PopDPC();
   void RunQueuedDPCs(ThreadState& state);
-  void CompleteOverlappedEx(u32 overlapped, X_RESULT result, u32 extended_error, u32 length);
+  void CompleteOverlappedEx(u32 overlapped, X_RESULT result, u32 extended_error, u32 length,
+                            u32 submitting_thread_id);
 
   TitleRuntime& runtime_;
   u32 dpc_list_head_ = 0;

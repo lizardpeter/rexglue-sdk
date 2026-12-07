@@ -159,6 +159,22 @@ class REX_KERNEL_API TitleRuntime final : public rex::NonCopyable {
 
   GuestMemory& GetGuestMemory() const;
 
+  // Explicitly back the single legacy XAM heap-flag page in the hosted
+  // kernel address range. Never map arbitrary missing guest pages.
+  [[nodiscard]] Result<void> PrepareHostedXamHeapFlag();
+
+  // Synchronously execute a system DLL's real process-attach entry in a
+  // kernel thread belonging to the system process, not the title process.
+  struct HostedSystemAttach {
+    u64 entry_result;
+    u32 bound_pads;
+  };
+  [[nodiscard]] Result<HostedSystemAttach> AttachHostedSystemModule(u32 address,
+                                                                  u32 module_handle);
+  [[nodiscard]] Result<void> RunHostedXamLaunchHandshake();
+  void NotifyHostedXamUiInitialized();
+
+
   /** Announces connected hosted pads to a registered guest binding callback. Guest thread only. */
   u32 AnnounceHostedPads();
 

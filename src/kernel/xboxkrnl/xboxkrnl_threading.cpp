@@ -21,6 +21,7 @@
 #include <rex/chrono.h>
 #include <rex/kernel/types/status.h>
 #include <rex/kernel/types/thread.h>
+#include <rex/kernel/guest_memory.h>
 #include <rex/kernel/xboxkrnl.h>
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
@@ -85,6 +86,15 @@ u32 ExCreateThread_entry(MappedU32 handle_ptr, u32 stack_size, MappedU32 thread_
       start_address.GetGuestAddress(), start_context.GetGuestAddress(),
       static_cast<u32>(creation_flags));
   auto& runtime = kernel::GetCurrent();
+  auto& memory = runtime.GetGuestMemory();
+  const u32 handle_out = handle_ptr.GetGuestAddress();
+  const u32 id_out = thread_id_ptr.GetGuestAddress();
+  if ((handle_out && !memory.GetWritableSpan(handle_out,4)) ||
+      (id_out && !memory.GetWritableSpan(id_out,4)))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (handle_out && id_out && u64{handle_out}<u64{id_out}+4 &&
+      u64{id_out}<u64{handle_out}+4)
+    return X_STATUS_INVALID_PARAMETER;
   u32 title_process = StateOf(runtime).GetTitleProcess();
   if (creation_flags & 2) {
     REXKRNL_WARN("ExCreateThread Title is creating a system thread!");
@@ -94,8 +104,6 @@ u32 ExCreateThread_entry(MappedU32 handle_ptr, u32 stack_size, MappedU32 thread_
   auto thread = std::make_unique<KernelThread>(
       runtime, stack_size, xapi_thread_startup, start_address.GetGuestAddress(),
       start_context.GetGuestAddress(), creation_flags, true, false, title_process);
-  KernelThread* raw = thread.get();
-
   X_HANDLE handle = 0;
   auto launched = runtime.GetThreadRegistry().Launch(std::move(thread));
   if (launched) {
@@ -106,18 +114,35 @@ u32 ExCreateThread_entry(MappedU32 handle_ptr, u32 stack_size, MappedU32 thread_
     REXKRNL_FAIL(result, "Thread creation failed: {:08X}", result);
   }
 
-  const u32 thread_id = raw->GetThreadID();
-  if (handle_ptr) {
-    if (creation_flags & 0x80) {
-      auto created_thread = runtime.GetThreadRegistry().FindByHandle(handle);
-      *handle_ptr = created_thread ? created_thread->GetGuestObject() : 0;
-    } else {
-      *handle_ptr = handle;
+  auto& table=runtime.GetObjectTable();
+  auto created=runtime.GetThreadRegistry().FindByHandle(handle);
+  if (!created) {
+    CloseOwned(table,handle);
+    return X_STATUS_INVALID_HANDLE;
+  }
+  const u32 thread_id=created->GetThreadID();
+  if (handle_out && (creation_flags & 0x80)) {
+    // The retail kernel returns an owned KTHREAD pointer, not a handle,
+    // for this creation flag. The hidden creation handle must not keep
+    // the object alive after the guest releases its pointer reference.
+    auto object=table.Get(handle);
+    if (!object || object.GetGuestAddress()!=created->GetGuestObject()) {
+      CloseOwned(table,handle);
+      return X_STATUS_INVALID_HANDLE;
     }
+    auto referenced=table.Reference(object);
+    if (!referenced) {
+      CloseOwned(table,handle);
+      return ToXStatus(referenced);
+    }
+    *handle_ptr=created->GetGuestObject();
+    CloseOwned(table,handle);
+  } else if (handle_out) {
+    *handle_ptr=handle;
+  } else {
+    CloseOwned(table,handle);
   }
-  if (thread_id_ptr) {
-    *thread_id_ptr = thread_id;
-  }
+  if (id_out) *thread_id_ptr=thread_id;
   REXKRNL_TRACE(
       "ExCreateThread -> "
       "{:#x} handle={:#x} tid={}",

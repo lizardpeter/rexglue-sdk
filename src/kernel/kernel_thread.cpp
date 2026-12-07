@@ -77,8 +77,8 @@ KernelThread::KernelThread(TitleRuntime& runtime, u32 stack_size, u32 xapi_threa
 }
 
 KernelThread::KernelThread(TitleRuntime& runtime, u32 stack_size, u32 creation_flags,
-                           rex::MoveOnlyFunction<int()> host_fn)
-    : KernelThread(runtime, stack_size, 0, 0, 0, creation_flags, false) {
+                           rex::MoveOnlyFunction<int()> host_fn, u32 process, bool guest_thread)
+    : KernelThread(runtime, stack_size, 0, 0, 0, creation_flags, guest_thread, false, process) {
   host_fn_ = std::move(host_fn);
 }
 

@@ -86,7 +86,7 @@ Dispatcher::~Dispatcher() {
 }
 
 void Dispatcher::CompleteOverlappedEx(u32 overlapped, X_RESULT result, u32 extended_error,
-                                      u32 length) {
+                                      u32 length, u32 submitting_thread_id) {
   auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
   rex::kernel::PublishOverlapped([&] {
     XOverlappedSetExtendedError(ptr, extended_error);
@@ -102,8 +102,10 @@ void Dispatcher::CompleteOverlappedEx(u32 overlapped, X_RESULT result, u32 exten
     }
   });
   if (XOverlappedGetCompletionRoutine(ptr)) {
-    X_HANDLE thread_handle = XOverlappedGetContext(ptr);
-    auto thread = runtime_.GetThreadRegistry().FindByHandle(thread_handle);
+    // Completion belongs to the original submitting thread, not a
+    // possibly recycled handle slot. The ID is captured by the host when
+    // the request is queued, rather than reread from guest memory.
+    auto thread = runtime_.GetThreadRegistry().Find(submitting_thread_id);
     if (thread) {
       u32 routine = XOverlappedGetCompletionRoutine(ptr);
       thread->EnqueueAPC(routine, result, length, overlapped);
@@ -121,8 +123,10 @@ u32 Dispatcher::Observe(rex::MoveOnlyFunction<u32()> observe) {
 
 void Dispatcher::Complete(u32 overlapped, const CompletionOptions& options) {
   auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
-  XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
-  CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options));
+  auto* submitting=KernelThread::GetCallingThread();
+  const u32 id=submitting ? submitting->GetThreadID() : 0;
+  XOverlappedSetContext(ptr,id); // reserved system context, no handle ownership
+  CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options),id);
 }
 
 void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<void()> work,
@@ -144,9 +148,11 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
   REXSYS_DEBUG("CompleteDeferred: queuing for overlapped {:08X}", overlapped);
   auto ptr = StateOf(runtime_).GetAddressSpace()->TranslateVirtual(overlapped);
   XOverlappedSetResult(ptr, X_ERROR_IO_PENDING);
-  XOverlappedSetContext(ptr, KernelThread::GetCurrentThreadHandle());
+  auto* submitting=KernelThread::GetCallingThread();
+  const u32 id=submitting ? submitting->GetThreadID() : 0;
+  XOverlappedSetContext(ptr,id);
   std::lock_guard lock(dispatch_mutex_);
-  dispatch_queue_.push_back([this, work = std::move(work), overlapped, pre = std::move(pre),
+  dispatch_queue_.push_back([this, work = std::move(work), overlapped, id, pre = std::move(pre),
                              post = std::move(post)]() mutable {
     REXSYS_DEBUG("Deferred overlapped {:08X}: running pre", overlapped);
     if (pre) {
@@ -159,7 +165,7 @@ void Dispatcher::CompleteDeferred(u32 overlapped, rex::MoveOnlyFunction<Completi
     const CompletionOptions options = work();
     REXSYS_DEBUG("Deferred overlapped {:08X}: completing with result {:08X}", overlapped,
                  options.result);
-    CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options));
+    CompleteOverlappedEx(overlapped, options.result, ExtendedError(options), Length(options),id);
     if (post) {
       REXSYS_DEBUG("Deferred overlapped {:08X}: running post", overlapped);
       post();
