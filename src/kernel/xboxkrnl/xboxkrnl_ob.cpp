@@ -36,6 +36,7 @@
 #include "kernel/argument_check.h"
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
+#include "kernel/path_check.h"
 
 namespace rex::kernel::xboxkrnl {
 using namespace rex::kernel;
@@ -446,9 +447,7 @@ u32 ObCreateSymbolicLink_entry(GuestPtrT<X_ANSI_STRING> path_ptr,
   auto target = rex::string::utf8_canonicalize_guest_path(
       kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), target_ptr));
 
-  if (rex::string::utf8_starts_with(path, u8"\\??\\")) {
-    path = path.substr(4);
-  }
+  path = StripDosDevicePrefix(std::move(path));
 
   auto linked = kernel::GetCurrentState().GetFileSystem()->Link(path, target);
   if (rex::string::utf8_starts_with_case(target, "\\Device\\Package_"))
@@ -464,9 +463,7 @@ u32 ObCreateSymbolicLink_entry(GuestPtrT<X_ANSI_STRING> path_ptr,
 u32 ObDeleteSymbolicLink_entry(GuestPtrT<X_ANSI_STRING> path_ptr) {
   auto path = rex::string::utf8_canonicalize_guest_path(
       kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), path_ptr));
-  if (rex::string::utf8_starts_with(path, u8"\\??\\")) {
-    path = path.substr(4);
-  }
+  path = StripDosDevicePrefix(std::move(path));
   if (!kernel::GetCurrentState().GetFileSystem()->Unlink(path)) {
     return X_STATUS_UNSUCCESSFUL;
   }

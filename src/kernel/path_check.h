@@ -11,6 +11,9 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cctype>
+#include <string_view>
 #include <string>
 #include <string_view>
 
@@ -77,14 +80,24 @@ inline bool IsValidPath(std::string_view path, PathUse use) {
 }
 
 /**
- * Removes the DOS device prefix from a path.
+ * Removes the DOS device directory prefix from a path: \\??\\ (the title's) or \\System??\\
+ * (the system process's, where XAM links the drives it opens packages through, such as
+ * _rand<hex>: for a new profile). The host keeps one drive namespace, so both name the same
+ * links.
  *
  * @param path The path a title passed to an export.
- * @return The path without a leading \\??\\ prefix.
+ * @return The path without the prefix.
  */
 inline std::string StripDosDevicePrefix(std::string path) {
+  constexpr std::string_view kSystem = "\\System??\\";
   if (path.starts_with("\\??\\")) {
     path.erase(0, 4);
+  } else if (path.size() >= kSystem.size() &&
+             std::equal(kSystem.begin(), kSystem.end(), path.begin(), [](char a, char b) {
+               return std::tolower(static_cast<unsigned char>(a)) ==
+                      std::tolower(static_cast<unsigned char>(b));
+             })) {
+    path.erase(0, kSystem.size());
   }
   return path;
 }
