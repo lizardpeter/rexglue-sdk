@@ -102,6 +102,10 @@ ModuleObject::ModuleObject(TitleRuntime* runtime_in, ModuleType type_in)
 ModuleObject::~ModuleObject() {
   if (type == ModuleType::kUser) {
     Unload();
+    if (user.guest_xex_header) {
+      StateOf(*runtime).GetAddressSpace()->SystemHeapFree(user.guest_xex_header);
+      user.guest_xex_header = 0;
+    }
   }
   StateOf(*runtime).GetAddressSpace()->SystemHeapFree(hmodule_ptr);
 }

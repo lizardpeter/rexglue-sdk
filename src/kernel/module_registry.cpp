@@ -507,6 +507,9 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
   }
 
   if (!AddUser(created)) {
+    // Registration happened before the registry published the module. Undo
+    // its own mappings/library before releasing its guest image and refs.
+    if (wired_recomp) UnwireRecompiledModule(*module);
     ReleaseDependencies(*module, call_entry);
     CloseOwned(table_, created);
     if (auto existing = FindUserModule(path)) {
@@ -538,6 +541,29 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
   return loaded;
 }
 
+void ModuleRegistry::UnwireRecompiledModule(ModuleObject& module) {
+  if (const std::string& key = module.user.recompiled_key; !key.empty()) {
+    auto cleared_range = StateOf(runtime_).GetFunctionDispatcher()->UnregisterModule(key);
+    if (cleared_range) {
+      for (const std::vector<X_HANDLE>& handles : {GetKernelModules(), GetUserModules()}) {
+        for (X_HANDLE listed : handles) {
+          if (auto cached = table_.Get<ModuleObject>(listed)) {
+            cached->InvalidateThunkCache(cleared_range->first, cleared_range->second);
+          }
+        }
+      }
+    }
+
+    std::lock_guard lock(recompiled_mutex_);
+    auto lib_it = module_libraries_.find(key);
+    if (lib_it != module_libraries_.end()) {
+      deferred_unload_libraries_.push_back(std::move(lib_it->second));
+      module_libraries_.erase(lib_it);
+    }
+  }
+  module.user.recompiled_key.clear();
+}
+
 void ModuleRegistry::UnloadUserModule(X_HANDLE module_handle, bool call_entry) {
   auto module = table_.Get<ModuleObject>(module_handle);
   if (!module) {
@@ -557,25 +583,7 @@ void ModuleRegistry::UnloadUserModule(X_HANDLE module_handle, bool call_entry) {
     }
   }
 
-  if (const std::string& key = module->user.recompiled_key; !key.empty()) {
-    auto cleared_range = StateOf(runtime_).GetFunctionDispatcher()->UnregisterModule(key);
-    if (cleared_range) {
-      for (const std::vector<X_HANDLE>& handles : {GetKernelModules(), GetUserModules()}) {
-        for (X_HANDLE listed : handles) {
-          if (auto cached = table_.Get<ModuleObject>(listed)) {
-            cached->InvalidateThunkCache(cleared_range->first, cleared_range->second);
-          }
-        }
-      }
-    }
-
-    std::lock_guard lock(recompiled_mutex_);
-    auto lib_it = module_libraries_.find(key);
-    if (lib_it != module_libraries_.end()) {
-      deferred_unload_libraries_.push_back(std::move(lib_it->second));
-      module_libraries_.erase(lib_it);
-    }
-  }
+  UnwireRecompiledModule(*module);
 
   const bool found_module = RemoveUser(module_handle);
   if (found_module) {

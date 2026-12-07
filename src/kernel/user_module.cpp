@@ -47,7 +47,9 @@ X_STATUS LoadXEXContinue(TitleRuntime& runtime, ModuleObject& module) {
   auto* memory = StateOf(runtime).GetAddressSpace();
   const auto& image = module.GetXEX()->GetImage();
   const auto header = image.GetHeaderBytes();
+  if (header.empty() || header.size() > UINT32_MAX) return X_STATUS_UNSUCCESSFUL;
   module.user.guest_xex_header = memory->SystemHeapAlloc(static_cast<u32>(header.size()));
+  if (!module.user.guest_xex_header) return X_STATUS_NO_MEMORY;
 
   u8* xex_header_ptr = memory->TranslateVirtual(module.user.guest_xex_header);
   std::memcpy(xex_header_ptr, header.data(), header.size());
@@ -165,6 +167,8 @@ X_STATUS ModuleObject::LoadFromFile(TitleRuntime& owning_runtime, std::string_vi
 
 X_STATUS ModuleObject::LoadFromMemory(TitleRuntime& owning_runtime, const void* addr,
                                       size_t length) {
+  if (!addr || length < sizeof(memory::FourCCT) || processor_module)
+    return X_STATUS_INVALID_PARAMETER;
   auto* dispatcher = StateOf(owning_runtime).GetFunctionDispatcher();
 
   BE<memory::FourCCT> magic;
@@ -244,7 +248,8 @@ X_STATUS ModuleObject::GetOptHeader(XEXHeaderKey key, void** out_ptr) {
 X_STATUS ModuleObject::GetOptHeaderGuestAddress(XEXHeaderKey key, u32* out_guest_address) const {
   REX_ASSERT(out_guest_address != nullptr);
   *out_guest_address = 0;
-  if (user.module_format == ModuleFormat::kELF) {
+  if (user.module_format == ModuleFormat::kELF || !user.guest_xex_header ||
+      !GetXEX() || !GetXEX()->IsLoaded()) {
     return X_STATUS_UNSUCCESSFUL;
   }
 

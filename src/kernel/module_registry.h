@@ -152,6 +152,8 @@ class ModuleRegistry final : public IModuleRegistry {
 
   void ReleaseDependencies(ModuleObject& module, bool call_entry);
 
+  void UnwireRecompiledModule(ModuleObject& module);
+
   TitleRuntime& runtime_;
   ObjectTable& table_;
   mutable rex::platform::RankedMutex mutex_{rex::platform::lock_rank::kModuleRegistry};

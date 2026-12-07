@@ -292,6 +292,8 @@ class REX_KERNEL_API XEXModule : public GuestModule {
 
   bool loaded_ = false;
   bool finished_load_ = false;
+  // Only ranges this image actually acquired may be released on failure.
+  std::vector<u32> owned_image_regions_;
 
   u32 base_address_ = 0;
 };

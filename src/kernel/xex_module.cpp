@@ -43,7 +43,9 @@ XEXModule::XEXModule(FunctionDispatcher* function_dispatcher, TitleRuntime& runt
       runtime_(&runtime),
       pe_(std::make_unique<filesystem::PEInfo>()) {}
 
-XEXModule::~XEXModule() = default;
+XEXModule::~XEXModule() {
+  Unload();
+}
 
 u32 XEXModule::GetEntryPoint() const {
   return image_ ? image_->GetOptHeaderValue(kXEXHeaderEntryPoint).value_or(0) : 0;
@@ -142,6 +144,8 @@ int XEXModule::ApplyPatch(XEXModule* module) {
   if (new_image_size > original_image_size) {
     const u32 size_delta = new_image_size - original_image_size;
     const u32 addr_new_mem = module->base_address_ + original_image_size;
+    // A grown patch owns a separate allocation, released with the base.
+    module->owned_image_regions_.reserve(module->owned_image_regions_.size()+1);
     const bool alloc_result = GetAddressSpace()
                                   ->LookupHeap(addr_new_mem)
                                   ->AllocFixed(addr_new_mem, size_delta, 4096,
@@ -152,6 +156,7 @@ int XEXModule::ApplyPatch(XEXModule* module) {
       REXSYS_FAIL(6, "Unable to allocate XEX memory at {:08X} with size {:08X}.", addr_new_mem,
                   size_delta);
     }
+    module->owned_image_regions_.push_back(addr_new_mem);
   }
 
   REX_ASSERT(!module->finished_load_);
@@ -197,9 +202,13 @@ bool XEXModule::Load(const std::string_view name, const std::string_view path, c
   if (!parsed) {
     return false;
   }
-  REX_ASSERT(!loaded_);
-  loaded_ = true;
+  if (loaded_ || image_ || !owned_image_regions_.empty()) return false;
   image_ = std::move(*parsed);
+  struct LoadRollback {
+    XEXModule& module;
+    bool committed = false;
+    ~LoadRollback() { if (!committed) module.Unload(); }
+  } rollback{*this};
 
   base_address_ = image_->GetOptHeaderValue(kXEXHeaderImageBaseAddress)
                       .value_or(image_->GetSecurity().load_address);
@@ -207,6 +216,8 @@ bool XEXModule::Load(const std::string_view name, const std::string_view path, c
   path_ = path;
 
   if (image_->IsPatch()) {
+    loaded_ = true;
+    rollback.committed = true;
     return true;
   }
 
@@ -218,7 +229,10 @@ bool XEXModule::Load(const std::string_view name, const std::string_view path, c
                              ? static_cast<u32>(xex_length - image_->GetHeaderBytes().size())
                              : GetImageSize();
 
+  // Reserve the ownership record before the guest allocation is acquired.
+  owned_image_regions_.reserve(1);
   auto* heap = GetAddressSpace()->LookupHeap(base_address_);
+  if (!heap || !base_address_ || !alloc_size) return false;
   HeapAllocation occupant{};
   if (!heap->QueryRegionInfo(base_address_, &occupant) || occupant.state != 0 ||
       occupant.region_size < rex::RoundUpPow2(alloc_size, heap->GetPageSize())) {
@@ -233,6 +247,7 @@ bool XEXModule::Load(const std::string_view name, const std::string_view path, c
     REXSYS_FAIL(false, "Unable to allocate XEX memory at {:08X} with size {:08X}.", base_address_,
                 alloc_size);
   }
+  owned_image_regions_.push_back(base_address_);
   pending_image_.assign(alloc_size, 0);
   std::span<u8> buffer(pending_image_);
   if (auto decoded = image_->Decode(file, buffer); !decoded) {
@@ -242,16 +257,16 @@ bool XEXModule::Load(const std::string_view name, const std::string_view path, c
   if (image_->GetKey() != filesystem::XEXKey::kRetail) {
     REXSYS_WARN("XEX decoded with a non retail key ({})", static_cast<u32>(image_->GetKey()));
   }
+  loaded_ = true;
+  rollback.committed = true;
   return true;
 }
 
 bool XEXModule::LoadContinue() {
-  REX_ASSERT(!finished_load_);
-  if (finished_load_) {
-    return true;
-  }
-  finished_load_ = true;
+  if (!loaded_ || !image_) return false;
+  if (finished_load_) return true;
   if (image_->IsPatch()) {
+    finished_load_ = true;
     return true;
   }
 
@@ -261,7 +276,9 @@ bool XEXModule::LoadContinue() {
   auto parsed_pe = GetKernelServices()->file_system->ParsePE(
       std::span<const u8>(pending_image_.data(), image_end));
   if (!parsed_pe) {
-    REXSYS_FAIL(false, "Failed to load XEX PE headers, {}", parsed_pe.error().GetDescription());
+    REXSYS_ERROR("Failed to load XEX PE headers, {}", parsed_pe.error().GetDescription());
+    Unload();
+    return false;
   }
   *pe_ = std::move(*parsed_pe);
   if (pe_->header_size < image_end) {
@@ -297,21 +314,31 @@ bool XEXModule::LoadContinue() {
   }
 
   PopulateBinaryData();
+  finished_load_ = true;
   return true;
 }
 
 bool XEXModule::Unload() {
-  if (!loaded_) {
-    return true;
+  // This also runs on partial Load failures, not only fully loaded images.
+  // Never release the requested base unless AllocFixed actually succeeded.
+  bool released = true;
+  for (auto it = owned_image_regions_.rbegin(); it != owned_image_regions_.rend(); ++it) {
+    if (!GetAddressSpace()->LookupHeap(*it)->Release(*it)) {
+      REXSYS_ERROR("Failed to release owned XEX allocation {:08X}", *it);
+      released = false;
+    }
   }
+  owned_image_regions_.clear();
   loaded_ = false;
-  if (!image_->IsPatch()) {
-    REX_ASSERT(base_address_ != 0);
-    GetAddressSpace()->LookupHeap(base_address_)->Release(base_address_);
-  }
+  finished_load_ = false;
   image_.reset();
   std::vector<u8>().swap(pending_image_);
-  return true;
+  import_libs_.clear();
+  binary_sections_.clear();
+  binary_symbols_.clear();
+  *pe_ = {};
+  base_address_ = 0;
+  return released;
 }
 
 bool XEXModule::SetupLibraryImports(std::string_view name,
