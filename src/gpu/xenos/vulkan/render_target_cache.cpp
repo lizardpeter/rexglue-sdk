@@ -1951,6 +1951,21 @@ std::unique_ptr<RenderTargetCache::RenderTarget> VulkanRenderTargetCache::Create
   }
   dfn.vkUpdateDescriptorSets(device, key.is_depth ? 2 : 1, descriptor_set_write, 0, nullptr);
 
+#if REX_PLATFORM_WIN32
+  const auto& device_properties = vulkan_device->GetProperties();
+  if (device_properties.vendorID == 0x8086 && device_properties.deviceID == 0x1912) {
+    static thread_local uint32_t traced_targets = 0;
+    if (traced_targets < 128) {
+      REXGPU_INFO("METRO_VULKAN_TRACE target={} guest_format={} host_format={} transfer_format={} samples={} extent={}x{} image={} view={} depth_stencil_view={} transfer_view={}",
+                  ++traced_targets, key.GetFormatName(), static_cast<int>(image_create_info.format),
+                  static_cast<int>(transfer_format), static_cast<int>(image_create_info.samples),
+                  image_create_info.extent.width, image_create_info.extent.height,
+                  static_cast<const void*>(image), static_cast<const void*>(view_depth_color),
+                  static_cast<const void*>(view_depth_stencil),
+                  static_cast<const void*>(view_color_transfer_separate));
+    }
+  }
+#endif
   return std::make_unique<VulkanRenderTarget>(
       key, *this, image, memory, view_depth_color, view_depth_stencil, view_stencil, view_srgb,
       view_color_transfer_separate, descriptor_set_index_transfer_source);

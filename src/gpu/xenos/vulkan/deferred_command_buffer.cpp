@@ -14,6 +14,7 @@
 #include <cstring>
 
 #include <rex/assert.h>
+#include <rex/logging/log_category.h>
 #include <rex/platform/perf.h>
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
@@ -39,6 +40,13 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   const gpu::vulkan::VulkanDevice::Functions& dfn =
       command_processor_.GetVulkanDevice()->GetFunctions();
   const uintmax_t* stream = command_stream_.Data();
+#if REX_PLATFORM_WIN32
+  const auto& device_properties = command_processor_.GetVulkanDevice()->GetProperties();
+  // Bound startup tracing to the Intel HD 530 involved in the Windows crash.
+  const bool trace = device_properties.vendorID == 0x8086 && device_properties.deviceID == 0x1912;
+  static thread_local uint32_t traced_calls = 0;
+  VkPipeline bound_graphics_pipeline = VK_NULL_HANDLE;
+#endif
   size_t stream_remaining = command_stream_.Size();
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
@@ -64,6 +72,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         } else {
           render_pass_begin_info.pClearValues = nullptr;
         }
+#if REX_PLATFORM_WIN32
+        if (trace && traced_calls < 512) {
+          REXGPU_INFO("METRO_VULKAN_TRACE seq={} begin_render_pass pass={} framebuffer={} extent={}x{}",
+                      ++traced_calls, static_cast<const void*>(args.render_pass),
+                      static_cast<const void*>(args.framebuffer), args.render_area.extent.width,
+                      args.render_area.extent.height);
+        }
+#endif
         dfn.vkCmdBeginRenderPass(command_buffer, &render_pass_begin_info, args.contents);
       } break;
 
@@ -98,6 +114,11 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkBindPipeline: {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
+#if REX_PLATFORM_WIN32
+        if (trace && args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
+          bound_graphics_pipeline = args.pipeline;
+        }
+#endif
         dfn.vkCmdBindPipeline(command_buffer, args.pipeline_bind_point, args.pipeline);
       } break;
 
@@ -170,6 +191,13 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkDraw: {
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+#if REX_PLATFORM_WIN32
+        if (trace && traced_calls < 512) {
+          REXGPU_INFO("METRO_VULKAN_TRACE seq={} draw pipeline={} vertices={} instances={} first_vertex={} first_instance={}",
+                      ++traced_calls, static_cast<const void*>(bound_graphics_pipeline),
+                      args.vertex_count, args.instance_count, args.first_vertex, args.first_instance);
+        }
+#endif
         dfn.vkCmdDraw(command_buffer, args.vertex_count, args.instance_count, args.first_vertex,
                       args.first_instance);
       } break;
@@ -219,6 +247,52 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
         rendering_info.pColorAttachments = color_attachments;
         rendering_info.pDepthAttachment = depth_attachment;
         rendering_info.pStencilAttachment = stencil_attachment;
+#if REX_PLATFORM_WIN32
+        if (trace && traced_calls < 512) {
+          const uint32_t sequence = ++traced_calls;
+          REXGPU_INFO("METRO_VULKAN_TRACE seq={} begin_rendering area={},{},{}x{} layers={} colors={} depth={} stencil={} flags={} view_mask={}",
+                      sequence, args.render_area.offset.x, args.render_area.offset.y,
+                      args.render_area.extent.width, args.render_area.extent.height, args.layer_count,
+                      args.color_attachment_count, args.has_depth_attachment,
+                      args.has_stencil_attachment, args.flags, args.view_mask);
+          const auto log_attachment = [sequence](const char* aspect, uint32_t index,
+                                                  const VkRenderingAttachmentInfo& attachment) {
+            REXGPU_INFO("METRO_VULKAN_TRACE seq={} attachment={} index={} view={} layout={} load={} store={} resolve_view={} resolve_layout={} resolve_mode={}",
+                        sequence, aspect, index, static_cast<const void*>(attachment.imageView),
+                        static_cast<int>(attachment.imageLayout), static_cast<int>(attachment.loadOp),
+                        static_cast<int>(attachment.storeOp),
+                        static_cast<const void*>(attachment.resolveImageView),
+                        static_cast<int>(attachment.resolveImageLayout),
+                        static_cast<int>(attachment.resolveMode));
+          };
+          for (uint32_t i = 0; i < args.color_attachment_count; ++i) {
+            log_attachment("color", i, color_attachments[i]);
+          }
+          if (depth_attachment) {
+            log_attachment("depth", 0, *depth_attachment);
+          }
+          if (stencil_attachment) {
+            log_attachment("stencil", 0, *stencil_attachment);
+          }
+        }
+#endif
+#if REX_PLATFORM_WIN32
+        // This Skylake driver faults when opening a color-only pass after depth/stencil.
+        // An explicit unused attachment is equivalent to a null attachment pointer.
+        VkRenderingAttachmentInfo unused_attachment = {};
+        if (trace && device_properties.driverVersion == 0x194843 &&
+            args.color_attachment_count && !depth_attachment && !stencil_attachment) {
+          unused_attachment.sType = VK_STRUCTURE_TYPE_RENDERING_ATTACHMENT_INFO;
+          unused_attachment.loadOp = VK_ATTACHMENT_LOAD_OP_DONT_CARE;
+          unused_attachment.storeOp = VK_ATTACHMENT_STORE_OP_DONT_CARE;
+          rendering_info.pDepthAttachment = &unused_attachment;
+          rendering_info.pStencilAttachment = &unused_attachment;
+          if (traced_calls < 512) {
+            REXGPU_INFO("METRO_VULKAN_TRACE seq={} intel_explicit_unused_depth_stencil",
+                        traced_calls);
+          }
+        }
+#endif
         dfn.vkCmdBeginRendering(command_buffer, &rendering_info);
       } break;
 
