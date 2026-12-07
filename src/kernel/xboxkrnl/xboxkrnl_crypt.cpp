@@ -1445,7 +1445,7 @@ REX_EXPORT_STUB(__imp__XeKeysGetVersions);
 REX_EXPORT_STUB(__imp__XeKeysSetRevocationList);
 REX_EXPORT_STUB(__imp__XeKeysExSaveKeyVault);
 REX_EXPORT_STUB(__imp__XeKeysExSetKey);
-REX_EXPORT_STUB(__imp__XeKeysExGetKey);
+REX_EXPORT_STUB_RETURN(__imp__XeKeysExGetKey, rex::kernel::X_STATUS_NOT_SUPPORTED);
 REX_EXPORT_STUB(__imp__XeKeysSecurityInitialize);
 REX_EXPORT_STUB(__imp__XeKeysSecurityLoadSettings);
 REX_EXPORT_STUB(__imp__XeKeysSecuritySaveSettings);

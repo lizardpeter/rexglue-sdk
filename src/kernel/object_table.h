@@ -74,6 +74,9 @@ class ObjectTable final : public IObjectTable {
   [[nodiscard]] Result<void> Close(X_HANDLE handle) override;
   [[nodiscard]] Result<void> Reference(const ObjectPin& object) override;
   [[nodiscard]] Result<void> Dereference(const ObjectPin& object) override;
+  [[nodiscard]] Result<void> AddGuestObject(std::unique_ptr<KernelObject> object,
+                                            u32 body_address) override;
+  [[nodiscard]] Result<X_HANDLE> InsertGuestObject(const ObjectPin& object) override;
   ObjectPin GetByAddress(u32 address) override;
   ObjectPin Get(X_HANDLE handle) override;
   std::vector<ObjectPin> GetAll() override;
@@ -92,6 +95,7 @@ class ObjectTable final : public IObjectTable {
   Slot* FindSlot(X_HANDLE handle);
   u32 AllocSlot();
   X_HANDLE AddSlot(KernelObject* object);
+  void SyncGuestCounts(KernelObject* object);
   KernelObject* Register(std::unique_ptr<KernelObject> object, const AddOptions& options);
   KernelObject* Detach(KernelObject* object, X_HANDLE handle);
   KernelObject* Settle(KernelObject* object);

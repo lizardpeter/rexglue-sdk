@@ -154,6 +154,11 @@ REX_DECLARE_INTERFACE(IObjectTable, 2)
    */
   [[nodiscard]] virtual ObjectPin Get(X_HANDLE handle) = 0;
 
+  // Register a body owned by an original guest allocator, initially without a handle.
+  [[nodiscard]] virtual Result<void> AddGuestObject(std::unique_ptr<KernelObject> object,
+                                                    u32 body_address) = 0;
+  [[nodiscard]] virtual Result<X_HANDLE> InsertGuestObject(const ObjectPin& object) = 0;
+
   /** Pins every `KernelObject`, once per `KernelObject`. */
   [[nodiscard]] virtual std::vector<ObjectPin> GetAll() = 0;
 

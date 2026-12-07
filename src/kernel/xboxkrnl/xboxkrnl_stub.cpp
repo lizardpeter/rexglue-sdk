@@ -27,7 +27,7 @@ REX_EXPORT_STUB(__imp__EtxConsumerRegister);
 REX_EXPORT_STUB(__imp__EtxConsumerUnregister);
 REX_EXPORT_STUB(__imp__EtxProducerLog);
 REX_EXPORT_STUB(__imp__EtxProducerLogV);
-REX_EXPORT_STUB(__imp__EtxProducerRegister);
+REX_EXPORT_STUB_RETURN(__imp__EtxProducerRegister, rex::kernel::X_STATUS_NOT_SUPPORTED);
 REX_EXPORT_STUB(__imp__EtxProducerUnregister);
 REX_EXPORT_STUB(__imp__EtxConsumerFlushBuffers);
 REX_EXPORT_STUB(__imp__EtxProducerLogXwpp);
@@ -88,11 +88,25 @@ REX_EXPORT_STUB(__imp__MtpdVerifyProximity);
 REX_EXPORT_STUB(__imp__NicAttach);
 REX_EXPORT_STUB(__imp__NicDetach);
 REX_EXPORT_STUB(__imp__NicFlushXmitQueue);
-REX_EXPORT_STUB(__imp__NicGetLinkState);
-REX_EXPORT_STUB(__imp__NicGetOpt);
+
+namespace rex::kernel::xboxkrnl {
+u32 NicGetLinkState_entry() {
+  return 0; // no attached guest Ethernet link, no speed/duplex flags
+}
+}
+REX_EXPORT(__imp__NicGetLinkState, rex::kernel::xboxkrnl::NicGetLinkState_entry)
+
+namespace rex::kernel::xboxkrnl {
+u32 NicGetOpt_entry(u32, u32, u32, u32) { return X_STATUS_NOT_SUPPORTED; }
+}
+REX_EXPORT(__imp__NicGetOpt, rex::kernel::xboxkrnl::NicGetOpt_entry)
 REX_EXPORT_STUB(__imp__NicGetStats);
 REX_EXPORT_STUB(__imp__NicRegisterDevice);
-REX_EXPORT_STUB(__imp__NicSetOpt);
+
+namespace rex::kernel::xboxkrnl {
+u32 NicSetOpt_entry(u32, u32, u32, u32) { return X_STATUS_NOT_SUPPORTED; }
+}
+REX_EXPORT(__imp__NicSetOpt, rex::kernel::xboxkrnl::NicSetOpt_entry)
 REX_EXPORT_STUB(__imp__NicSetUnicastAddress);
 REX_EXPORT_STUB(__imp__NicShutdown);
 REX_EXPORT_STUB(__imp__NicUnregisterDevice);

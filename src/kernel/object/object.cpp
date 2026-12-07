@@ -27,6 +27,7 @@
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/guest_allocator.h>
+#include <rex/kernel/guest_memory.h>
 #include <rex/platform/sync.h>
 #include <rex/kernel/object/object_table.h>
 
@@ -38,6 +39,8 @@ namespace {
 
 struct WaitTarget {
   ThreadPin thread;
+  ObjectPin guest_dispatcher;
+  bool invalid_custom_wait = false;
   rex::platform::WaitHandle* handle = nullptr;
   MutantObject* mutant = nullptr;
 };
@@ -68,6 +71,23 @@ rex::platform::WaitHandle* HandleOf(ObjectData& data) {
 WaitTarget TargetOf(TitleRuntime& runtime, const ObjectPin& object) {
   REX_ASSERT(object);
   WaitTarget target;
+  const auto& raw = object.GetKernelObject();
+  if (raw.guest_object_type) {
+    const u32 address = raw.guest_wait_address;
+    const auto header = runtime.GetGuestMemory().Load<X_DISPATCH_HEADER>(address);
+    // Only the original embedded and shared event shapes are verified.
+    // Do not interpret a custom object's vtable as a dispatcher header.
+    if (!address || (address & 3) || !header || header->type > 1) {
+      target.invalid_custom_wait = true;
+      return target;
+    }
+    target.guest_dispatcher = runtime.GetObjectTable().ResolveObject(address, -1);
+    if (target.guest_dispatcher &&
+        std::get_if<EventObject>(&target.guest_dispatcher.GetData()))
+      target.handle = HandleOf(target.guest_dispatcher.GetData());
+    target.invalid_custom_wait = !target.handle;
+    return target;
+  }
   if (auto* ref = std::get_if<ThreadRef>(&object.GetData())) {
     target.thread = runtime.GetThreadRegistry().Find(ref->thread_id);
     target.handle = target.thread ? target.thread->GetThread() : nullptr;
@@ -221,6 +241,7 @@ void FreeObjectBlock(kernel::GuestAddressSpace* memory, u32 address, WorkspaceHe
 X_STATUS Wait(TitleRuntime& runtime, const ObjectPin& object, [[maybe_unused]] u32 wait_reason,
               [[maybe_unused]] u32 processor_mode, u32 alertable, u64* opt_timeout) {
   WaitTarget target = TargetOf(runtime, object);
+  if (target.invalid_custom_wait) return X_STATUS_OBJECT_TYPE_MISMATCH;
   if (!target.handle) {
     return X_STATUS_SUCCESS;
   }
@@ -247,6 +268,7 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
                        [[maybe_unused]] u32 processor_mode, u32 alertable, u64* opt_timeout) {
   WaitTarget signal = TargetOf(runtime, signal_object);
   WaitTarget wait = TargetOf(runtime, wait_object);
+  if (signal.invalid_custom_wait || wait.invalid_custom_wait) return X_STATUS_OBJECT_TYPE_MISMATCH;
   if (!wait.handle) {
     return X_STATUS_SUCCESS;
   }
@@ -282,6 +304,7 @@ X_STATUS WaitMultiple(TitleRuntime& runtime, std::span<const ObjectPin> objects,
   size_t idle_index = objects.size();
   for (const ObjectPin& object : objects) {
     WaitTarget target = TargetOf(runtime, object);
+    if (target.invalid_custom_wait) return X_STATUS_OBJECT_TYPE_MISMATCH;
     if (!target.handle) {
       idle_index = std::min(idle_index, targets.size());
     } else if (wait_type ? idle_index == objects.size() : true) {

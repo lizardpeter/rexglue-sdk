@@ -11,6 +11,7 @@
 #pragma once
 
 #include <atomic>
+#include <functional>
 #include <memory>
 #include <string>
 #include <utility>
@@ -62,6 +63,13 @@ struct KernelObject {
   bool header_hold = false;      /**< Held by ResolveObject until ForgetAddress, like a handle. */
   u32 pointer_refs = 0;          /**< Pointer references, which keep the object without a handle. */
   u32 guest_ptr = 0;             /**< Address of the object body, 0 without a guest block. */
+  u32 guest_object_type = 0;
+  u32 guest_wait_address = 0;
+  bool guest_creation_pending = false;
+  bool guest_published = false;
+  std::function<void(bool)> guest_cleanup;
+  std::function<void(u32)> guest_close;
+  u32 guest_close_holds = 0;
   bool owns_guest_block = false; /**< True when the destructor frees the block at guest_ptr. */
   /** Set when a Ke initializer rewrote the header of an object that owns its block. */
   std::atomic<bool> reinit_pending{false};

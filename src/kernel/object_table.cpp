@@ -115,6 +115,8 @@ void RebuildHostState(KernelObject& object, u32 address, i32 as_type, X_DISPATCH
 }  // namespace
 
 KernelObject::~KernelObject() {
+  if (guest_cleanup)
+    log::NoThrow(log::system, [this] { guest_cleanup(guest_published); });
   if (owns_guest_block && memory != nullptr) {
     FreeObjectBlock(memory, guest_ptr, workspace);
   }
@@ -132,6 +134,14 @@ void ObjectTable::Reset() {
     std::unique_lock lock(mutex_);
     std::lock_guard name_lock(name_mutex_);
     for (auto& [raw, owned] : objects_) {
+      // Reset follows stopped guest threads and UnloadAll(). Guest code is
+      // no longer callable, including the pool release routine. The
+      // title address space owns and reclaims all remaining guest blocks.
+      // Disarm both callbacks before removing the table's ownership, even
+      // if an outstanding host pin delays the native object's destruction.
+      raw->guest_published = false;
+      raw->guest_cleanup = {};
+      raw->guest_close = {};
       retired.push_back(owned.release());
     }
     objects_.clear();
@@ -187,11 +197,20 @@ u32 ObjectTable::AllocSlot() {
   return last_free_slot_;
 }
 
+void ObjectTable::SyncGuestCounts(KernelObject* object) {
+  if (!object->guest_object_type || !memory_) return;
+  auto* header = memory_->TranslateVirtual<X_OBJECT_HEADER*>(
+      object->guest_ptr - static_cast<u32>(sizeof(X_OBJECT_HEADER)));
+  header->pointer_count = object->pointer_refs + object->guest_close_holds + static_cast<u32>(object->handles.size());
+  header->handle_count = static_cast<u32>(object->handles.size());
+}
+
 X_HANDLE ObjectTable::AddSlot(KernelObject* object) {
   const u32 index = AllocSlot();
   const X_HANDLE handle = kHandleBase + (index << 2);
   slots_[index] = Slot{object};
   object->handles.push_back(handle);
+  SyncGuestCounts(object);
   return handle;
 }
 
@@ -227,6 +246,35 @@ u32 ObjectTable::GetTypeAddress(ObjectType type) const {
 ObjectBlock ObjectTable::AllocateObjectBlock(u32 size, ObjectType type, ObjectBlockHeap heap) {
   return AllocObjectBlock(memory_, size, GetTypeAddress(type),
                           heap == ObjectBlockHeap::kWorkspace ? workspace_ : nullptr);
+}
+
+Result<void> ObjectTable::AddGuestObject(std::unique_ptr<KernelObject> object,
+                                         u32 body_address) {
+  if (!object || !object->guest_object_type || !body_address || !object->guest_cleanup)
+    return Err(StatusError(X_STATUS_INVALID_PARAMETER));
+  std::unique_lock lock(mutex_);
+  if (block_objects_.contains(body_address))
+    return Err(StatusError(X_STATUS_OBJECT_NAME_COLLISION));
+  object->pointer_refs = 1;
+  object->guest_creation_pending = true;
+  KernelObject* raw = Register(std::move(object), AddOptions{{}, ObjectBlock{body_address}});
+  raw->guest_published = true;
+  SyncGuestCounts(raw);
+  return Ok();
+}
+
+Result<X_HANDLE> ObjectTable::InsertGuestObject(const ObjectPin& object) {
+  if (!object) return Err<X_HANDLE>(StatusError(X_STATUS_INVALID_HANDLE));
+  std::unique_lock lock(mutex_);
+  KernelObject* raw = &object.GetKernelObject();
+  if (!objects_.contains(raw) || !raw->guest_object_type ||
+      !raw->guest_creation_pending || !raw->pointer_refs)
+    return Err<X_HANDLE>(StatusError(X_STATUS_INVALID_HANDLE));
+  const auto handle = AddSlot(raw);
+  --raw->pointer_refs;
+  raw->guest_creation_pending = false;
+  SyncGuestCounts(raw);
+  return handle;
 }
 
 Result<X_HANDLE> ObjectTable::AddEvent(bool manual_reset, bool initial_state) {
@@ -293,7 +341,7 @@ Result<X_HANDLE> ObjectTable::Open(const ObjectPin& object) {
 }
 
 KernelObject* ObjectTable::Settle(KernelObject* object) {
-  if (!object->handles.empty() || object->pointer_refs > 0 || object->header_hold) {
+  if (!object->handles.empty() || object->pointer_refs > 0 || object->header_hold || object->guest_close_holds) {
     return nullptr;
   }
   if (auto block = block_objects_.find(object->guest_ptr);
@@ -309,6 +357,7 @@ KernelObject* ObjectTable::Settle(KernelObject* object) {
 KernelObject* ObjectTable::Detach(KernelObject* object, X_HANDLE handle) {
   slots_[GetHandleSlot(handle)] = Slot{};
   std::erase(object->handles, handle);
+  SyncGuestCounts(object);
   if (!object->name.empty()) {
     std::lock_guard name_lock(name_mutex_);
     auto it = names_.find(string::StringKeyIgnoreCase(object->name));
@@ -325,21 +374,40 @@ KernelObject* ObjectTable::Detach(KernelObject* object, X_HANDLE handle) {
 
 Result<void> ObjectTable::Close(X_HANDLE handle) {
   handle = Translate(handle);
-  if (!handle) {
-    return Err(StatusError(X_STATUS_INVALID_HANDLE));
-  }
+  if (!handle) return Err(StatusError(X_STATUS_INVALID_HANDLE));
   KernelObject* retired = nullptr;
+  ObjectPin closing;
+  u32 prior_count = 0;
   {
     std::unique_lock lock(mutex_);
     Slot* slot = FindSlot(handle);
-    if (!slot) {
-      return Err(StatusError(X_STATUS_INVALID_HANDLE));
+    if (!slot) return Err(StatusError(X_STATUS_INVALID_HANDLE));
+    auto* raw = slot->object;
+    if (raw->guest_close) {
+      // Transfer the closing handle's pointer ownership to a transient
+      // callback hold, and pin the C++ object across unlocked guest execution.
+      prior_count = static_cast<u32>(raw->handles.size());
+      ++raw->guest_close_holds;
+      raw->pins.Pin();
+      closing = ObjectPin(raw, 0);
     }
-    retired = Detach(slot->object, handle);
+    retired = Detach(raw, handle);
   }
-  if (retired) {
-    Retire(retired);
+  if (closing) {
+    auto* raw = &closing.GetKernelObject();
+    // The original callback may reference this object or close other
+    // handles. Never invoke it while holding the object-table lock.
+    log::NoThrow(log::system, [&] { raw->guest_close(prior_count); });
+    {
+      std::unique_lock lock(mutex_);
+      if (objects_.contains(raw)) {
+        --raw->guest_close_holds;
+        SyncGuestCounts(raw);
+        retired = Settle(raw);
+      }
+    }
   }
+  if (retired) Retire(retired);
   return Ok();
 }
 
@@ -350,6 +418,7 @@ Result<void> ObjectTable::Reference(const ObjectPin& object) {
     return Err(StatusError(X_STATUS_INVALID_HANDLE));
   }
   ++raw->pointer_refs;
+  SyncGuestCounts(raw);
   return Ok();
 }
 
@@ -365,6 +434,7 @@ Result<void> ObjectTable::Dereference(const ObjectPin& object) {
       return Err(StatusError(X_STATUS_INVALID_PARAMETER));
     }
     --raw->pointer_refs;
+    SyncGuestCounts(raw);
     retired = Settle(raw);
   }
   if (retired) {

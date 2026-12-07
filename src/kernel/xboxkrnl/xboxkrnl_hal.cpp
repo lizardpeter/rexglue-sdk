@@ -36,7 +36,14 @@ void HalReturnToFirmware_entry(u32 routine) {
 
 REX_EXPORT(__imp__HalReturnToFirmware, rex::kernel::xboxkrnl::HalReturnToFirmware_entry)
 
-REX_EXPORT_STUB(__imp__HalGetCurrentAVPack);
+
+namespace rex::kernel::xboxkrnl {
+u32 HalGetCurrentAVPack_entry() {
+  constexpr u32 kHostedDigitalDisplayAVPack=8;
+  return kHostedDigitalDisplayAVPack;
+}
+}
+REX_EXPORT(__imp__HalGetCurrentAVPack, rex::kernel::xboxkrnl::HalGetCurrentAVPack_entry)
 REX_EXPORT_STUB(__imp__HalGpioControl);
 REX_EXPORT_STUB(__imp__HalOpenCloseODDTray);
 REX_EXPORT_STUB(__imp__HalReadWritePCISpace);
@@ -58,7 +65,7 @@ REX_EXPORT_STUB(__imp__HalFinalizePowerLossRecovery);
 REX_EXPORT_STUB(__imp__HalSetPowerLossRecovery);
 REX_EXPORT_STUB(__imp__HalRegisterXamPowerDownCallback);
 REX_EXPORT_STUB(__imp__HalRegisterHdDvdRomNotification);
-REX_EXPORT_STUB(__imp__HalGetNotedArgonErrors);
+REX_EXPORT_STUB_RETURN(__imp__HalGetNotedArgonErrors, 0);
 REX_EXPORT_STUB(__imp__HalReadArgonEeprom);
 REX_EXPORT_STUB(__imp__HalWriteArgonEeprom);
 REX_EXPORT_STUB(__imp__HalConfigureVeDevice);

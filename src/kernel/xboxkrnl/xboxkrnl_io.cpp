@@ -1019,8 +1019,13 @@ u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, [[maybe_unused]] Mapped
                                               [[maybe_unused]] u32 output_length,
                                               [[maybe_unused]] MappedU32 returned_length,
                                               [[maybe_unused]] u32 unk) {
-  REX_KERNEL_STUB("IoSynchronousDeviceIoControlRequest({:#x})", static_cast<u32>(ioctl));
-  return X_STATUS_SUCCESS;
+  // A hosted file or dispatcher object is not an optical device provider.
+  // Do not signal success or populate unspecified response data.
+  REXKRNL_TRACE("Hosted device control without provider: {:#x}", ioctl);
+  if (!device_object.GetGuestAddress() ||
+      !kernel::GetCurrent().GetObjectTable().GetByAddress(device_object.GetGuestAddress()))
+    return X_STATUS_INVALID_HANDLE;
+  return X_STATUS_NOT_SUPPORTED;
 }
 
 u32 StfsCreateDevice_entry(u32 request, u32 request_bytes) {
@@ -1049,15 +1054,51 @@ u32 StfsControlDevice_entry(u32 device_object, u32 ioctl) {
 
 }  // namespace rex::kernel::xboxkrnl
 
-REX_EXPORT(__imp__NtCreateFile, rex::kernel::xboxkrnl::NtCreateFile_entry)
-REX_EXPORT(__imp__NtOpenFile, rex::kernel::xboxkrnl::NtOpenFile_entry)
+REX_HOOK_RAW(__imp__NtCreateFile) {
+  const auto lr=static_cast<::rex::u32>(ctx.lr);
+  const auto r3=ctx.r3.u32, r4=ctx.r4.u32, r5=ctx.r5.u32, r6=ctx.r6.u32, r7=ctx.r7.u32;
+  ::rex::ppc::GuestToHostThunk<rex::kernel::xboxkrnl::NtCreateFile_entry>(ctx,base);
+  if ((lr>=0x815F0000u && lr<0x81C00000u) ||
+      (lr>=0x92000000u && lr<0x93028000u)) {
+    static std::atomic_uint count{0};
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if (n<=8 || (n & (n-1))==0)
+      REXCPU_WARN("METRO_CONTRACT name=NtCreateFile lr=0x{:08X} args={:08X},{:08X},{:08X},{:08X},{:08X} result=0x{:08X} count={}",
+                  lr,r3,r4,r5,r6,r7,ctx.r3.u32,n);
+  }
+}
+REX_HOOK_RAW(__imp__NtOpenFile) {
+  const auto lr=static_cast<::rex::u32>(ctx.lr);
+  const auto r3=ctx.r3.u32, r4=ctx.r4.u32, r5=ctx.r5.u32, r6=ctx.r6.u32, r7=ctx.r7.u32;
+  ::rex::ppc::GuestToHostThunk<rex::kernel::xboxkrnl::NtOpenFile_entry>(ctx,base);
+  if ((lr>=0x815F0000u && lr<0x81C00000u) ||
+      (lr>=0x92000000u && lr<0x93028000u)) {
+    static std::atomic_uint count{0};
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if (n<=8 || (n & (n-1))==0)
+      REXCPU_WARN("METRO_CONTRACT name=NtOpenFile lr=0x{:08X} args={:08X},{:08X},{:08X},{:08X},{:08X} result=0x{:08X} count={}",
+                  lr,r3,r4,r5,r6,r7,ctx.r3.u32,n);
+  }
+}
 REX_EXPORT(__imp__NtReadFile, rex::kernel::xboxkrnl::NtReadFile_entry)
 REX_EXPORT(__imp__NtReadFileScatter, rex::kernel::xboxkrnl::NtReadFileScatter_entry)
 REX_EXPORT(__imp__NtWriteFile, rex::kernel::xboxkrnl::NtWriteFile_entry)
 REX_EXPORT(__imp__NtCreateIoCompletion, rex::kernel::xboxkrnl::NtCreateIoCompletion_entry)
 REX_EXPORT(__imp__NtSetIoCompletion, rex::kernel::xboxkrnl::NtSetIoCompletion_entry)
 REX_EXPORT(__imp__NtRemoveIoCompletion, rex::kernel::xboxkrnl::NtRemoveIoCompletion_entry)
-REX_EXPORT(__imp__NtQueryFullAttributesFile, rex::kernel::xboxkrnl::NtQueryFullAttributesFile_entry)
+REX_HOOK_RAW(__imp__NtQueryFullAttributesFile) {
+  const auto lr=static_cast<::rex::u32>(ctx.lr);
+  const auto r3=ctx.r3.u32, r4=ctx.r4.u32, r5=ctx.r5.u32, r6=ctx.r6.u32, r7=ctx.r7.u32;
+  ::rex::ppc::GuestToHostThunk<rex::kernel::xboxkrnl::NtQueryFullAttributesFile_entry>(ctx,base);
+  if ((lr>=0x815F0000u && lr<0x81C00000u) ||
+      (lr>=0x92000000u && lr<0x93028000u)) {
+    static std::atomic_uint count{0};
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if (n<=8 || (n & (n-1))==0)
+      REXCPU_WARN("METRO_CONTRACT name=NtQueryFullAttributesFile lr=0x{:08X} args={:08X},{:08X},{:08X},{:08X},{:08X} result=0x{:08X} count={}",
+                  lr,r3,r4,r5,r6,r7,ctx.r3.u32,n);
+  }
+}
 REX_EXPORT(__imp__NtQueryDirectoryFile, rex::kernel::xboxkrnl::NtQueryDirectoryFile_entry)
 REX_EXPORT(__imp__NtFlushBuffersFile, rex::kernel::xboxkrnl::NtFlushBuffersFile_entry)
 REX_EXPORT(__imp__NtOpenSymbolicLinkObject, rex::kernel::xboxkrnl::NtOpenSymbolicLinkObject_entry)
@@ -1069,7 +1110,19 @@ REX_EXPORT(__imp__NtDeviceIoControlFile, rex::kernel::xboxkrnl::NtDeviceIoContro
 REX_EXPORT(__imp__IoCreateDevice, rex::kernel::xboxkrnl::IoCreateDevice_entry)
 REX_EXPORT(__imp__IoDismountVolumeByFileHandle,
            rex::kernel::xboxkrnl::IoDismountVolumeByFileHandle_entry)
-REX_EXPORT(__imp__IoDismountVolumeByName, rex::kernel::xboxkrnl::IoDismountVolumeByName_entry)
+REX_HOOK_RAW(__imp__IoDismountVolumeByName) {
+  const auto lr=static_cast<::rex::u32>(ctx.lr);
+  const auto r3=ctx.r3.u32, r4=ctx.r4.u32, r5=ctx.r5.u32, r6=ctx.r6.u32, r7=ctx.r7.u32;
+  ::rex::ppc::GuestToHostThunk<rex::kernel::xboxkrnl::IoDismountVolumeByName_entry>(ctx,base);
+  if ((lr>=0x815F0000u && lr<0x81C00000u) ||
+      (lr>=0x92000000u && lr<0x93028000u)) {
+    static std::atomic_uint count{0};
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if (n<=8 || (n & (n-1))==0)
+      REXCPU_WARN("METRO_CONTRACT name=IoDismountVolumeByName lr=0x{:08X} args={:08X},{:08X},{:08X},{:08X},{:08X} result=0x{:08X} count={}",
+                  lr,r3,r4,r5,r6,r7,ctx.r3.u32,n);
+  }
+}
 REX_EXPORT(__imp__IoSynchronousDeviceIoControlRequest,
            rex::kernel::xboxkrnl::IoSynchronousDeviceIoControlRequest_entry)
 REX_EXPORT(__imp__StfsCreateDevice, rex::kernel::xboxkrnl::StfsCreateDevice_entry)

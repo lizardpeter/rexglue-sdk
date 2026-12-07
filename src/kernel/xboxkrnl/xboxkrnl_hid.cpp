@@ -385,7 +385,17 @@ REX_EXPORT_STUB(__imp__XInputdGetTextDeviceKeyLocks);
 REX_EXPORT_STUB(__imp__XInputdControl);
 REX_EXPORT_STUB(__imp__XInputdSetWifiChannel);
 REX_EXPORT_STUB(__imp__XInputdGetDevicePid);
-REX_EXPORT_STUB(__imp__XInputdGetFailedConnectionOrBind);
+
+namespace rex::kernel::xboxkrnl {
+u32 XInputdGetFailedConnectionOrBind_entry(u32 output) {
+  auto& memory=kernel::GetCurrent().GetGuestMemory();
+  if (!output || !memory.GetWritableSpan(output,sizeof(be_u32)))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (!memory.Store(output,be_u32{0}))return X_STATUS_ACCESS_VIOLATION;
+  return X_STATUS_SUCCESS;
+}
+}
+REX_EXPORT(__imp__XInputdGetFailedConnectionOrBind, rex::kernel::xboxkrnl::XInputdGetFailedConnectionOrBind_entry)
 REX_EXPORT_STUB(__imp__XInputdSetFailedConnectionOrBindCallback);
 REX_EXPORT_STUB(__imp__XInputdSetMinMaxAuthDelay);
 
