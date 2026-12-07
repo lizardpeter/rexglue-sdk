@@ -34,6 +34,43 @@ class TitleRuntime;
 namespace rex::kernel {
 
 class XMADecoder;
+class GuestMemory;
+
+enum class RetailRenderContext { kNone, kXam17559, kBootanim17559 };
+// Match callback entry and exact loaded retail image layout. Generated direct
+// calls need not preserve the guest LR at a host kernel export.
+constexpr RetailRenderContext GetRetailRenderContext(u32 callback,u32 base,u32 size,u32 entry) {
+  if (callback==0x819A5878u && base==0x815f0000u && size==0x610000u && entry==0x81696af0u)
+    return RetailRenderContext::kXam17559;
+  if (callback==0x9804BEA0u && base==0x98000000u && size==638976u && entry==0)
+    return RetailRenderContext::kBootanim17559;
+  return RetailRenderContext::kNone;
+}
+
+// The exact retail global-tail wrappers ignore the callback argument, load
+// their own engine global, and execute the original renderer. Both engines
+// index scratch pairs using PCR+268. Match all four image identity fields.
+constexpr u32 GetRetailRenderEngineSlot(u32 callback,u32 base,u32 size,u32 entry) {
+  if(callback==0x819AE4E8u && base==0x815F0000u && size==0x610000u && entry==0x81696AF0u)
+    return 0x81B5B5E4u;
+  if(callback==0x92415C28u && base==0x92000000u && size==0x1028000u && entry==0x92196610u)
+    return 0x92A5BEF0u;
+  return 0;
+}
+u8 GetRetailInitializedCPUMask(GuestMemory& mem,u32 engine);
+
+// The original engine provisions its scratch buffers in pairs per CPU.
+// Keep the registration CPU only if that CPU owns a complete pair; otherwise
+// a unique initialized pair is authoritative. Never invent a missing buffer.
+constexpr u8 SelectRetailRenderCPU(u8 registration_cpu,u8 initialized_mask) {
+  initialized_mask &= 0x3fu;
+  if (registration_cpu<6 && (initialized_mask & (1u<<registration_cpu)))
+    return registration_cpu;
+  if (!initialized_mask || (initialized_mask & (initialized_mask-1)))return 0xff;
+  for (u8 cpu=0;cpu<6;++cpu)
+    if (initialized_mask & (1u<<cpu))return cpu;
+  return 0xff;
+}
 
 /** Owns 8 render client slots, the "Audio Worker" thread and the XMA decoder. */
 class APU : public NonCopyable {
@@ -72,14 +109,16 @@ class APU : public NonCopyable {
    * @return The slot index, or a Runtime error with code X_STATUS_NO_MEMORY when 8 clients are
    *         registered or X_STATUS_UNSUCCESSFUL when the audio system refuses the stream.
    */
-  [[nodiscard]] Result<u32> RegisterClient(u32 callback, u32 callback_arg);
+  [[nodiscard]] Result<u32> RegisterClient(u32 callback, u32 callback_arg,
+                             bool direct_context = false, u32 driver_out = 0, u8 callback_cpu = 0xff);
 
   /**
    * Closes a client stream and drains its credits.
    *
    * @param index A slot index from RegisterClient.
    */
-  void UnregisterClient(u32 index);
+  bool UnregisterClient(u32 index);
+  bool IsClientActive(u32 index);
 
   /**
    * Submits a title frame of a client.
@@ -87,7 +126,7 @@ class APU : public NonCopyable {
    * @param index A slot index from RegisterClient.
    * @param samples_ptr Guest address of the frame.
    */
-  void SubmitFrame(u32 index, u32 samples_ptr);
+  bool SubmitFrame(u32 index, u32 samples_ptr);
 
   /** Parks or resumes the worker and the XMA decoder. A repeated value returns at once. */
   void SetPaused(bool paused);
@@ -119,9 +158,14 @@ class APU : public NonCopyable {
     u32 wrapped_callback_arg = 0;
     bool in_use = false;
     bool refused_logged = false;
+    bool direct_context = false;
+    bool in_flight = false;
+    bool retiring = false;
+    u8 callback_cpu = 0xff;
   };
 
   void WorkerMain();
+  void FinishCallback(u32 index);
 
   TitleRuntime& runtime_;
   rex::apu::IAudioSystem* audio_;

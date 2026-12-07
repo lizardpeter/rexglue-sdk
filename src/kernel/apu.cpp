@@ -4,6 +4,7 @@
 #include <array>
 #include <chrono>
 #include <cstddef>
+#include <cstring>
 
 #include <rex/platform/perf.h>
 #include <rex/logging/log_category.h>
@@ -23,6 +24,21 @@
 #include "kernel/title_state.h"
 
 namespace rex::kernel {
+
+u8 GetRetailInitializedCPUMask(GuestMemory& mem,u32 engine) {
+  if (!engine || engine>0xffffffffu-60u || !mem.GetReadOnlySpan(engine,60))return 0;
+  u8 initialized=0;
+  for (u8 cpu=0;cpu<6;++cpu) {
+    const auto a=mem.Load<be_u32>(engine+12+8*cpu);
+    const auto b=mem.Load<be_u32>(engine+16+8*cpu);
+    if (!a || !b)return 0;
+    const u32 pa=*a,pb=*b;
+    if (pa && pb && pa!=pb && mem.GetReadOnlySpan(pa,24) &&
+        mem.GetReadOnlySpan(pb,24))initialized|=static_cast<u8>(1u<<cpu);
+  }
+  return initialized;
+}
+
 
 namespace {
 
@@ -90,12 +106,32 @@ void APU::WorkerMain() {
       const auto index = result.second;
       u32 client_callback;
       u32 client_callback_arg;
+      u8 callback_cpu=0xff;
       {
         std::lock_guard lock(mutex_);
-        client_callback = clients_[index].callback;
-        client_callback_arg = clients_[index].wrapped_callback_arg;
+        auto& client=clients_[index];
+        client_callback=client.in_use && !client.retiring ? client.callback : 0;
+        client_callback_arg=client.direct_context ? client.callback_arg : client.wrapped_callback_arg;
+        callback_cpu=client.callback_cpu;
+        if (client_callback) {
+          REX_ASSERT(!client.in_flight);
+          client.in_flight=true;
+        }
       }
       if (client_callback) {
+        // Pin the slot through the entire original callback, including a
+        // stop exception or a callback unregistering itself.
+        rex::ScopeGuard pin([this,index] { FinishCallback(index); });
+        // Enter the processor-local context selected from the original
+        // engine allocation state. The SDK worker is otherwise born on CPU 0.
+        auto* calling=KernelThread::GetCallingThread();
+        const auto previous_cpu=calling->GetActiveCPU();
+        if (callback_cpu<6 && callback_cpu!=previous_cpu)
+          calling->SetActiveCPU(callback_cpu);
+        rex::ScopeGuard restore_cpu([calling,previous_cpu,callback_cpu] {
+          if (callback_cpu<6 && calling->GetActiveCPU()!=previous_cpu)
+            calling->SetActiveCPU(previous_cpu);
+        });
         REX_PROFILE_SCOPE_TEXT("apu", "rex::kernel::APU->client_callback");
         u64 args[] = {client_callback_arg};
         StateOf(runtime_).GetFunctionDispatcher()->Execute(
@@ -161,13 +197,13 @@ void APU::Shutdown() {
   }
 }
 
-Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
+Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg, bool direct_context, u32 driver_out, u8 callback_cpu) {
   if (!audio_) {
     REXAPU_ERROR("the program has no audio system, a render client is refused");
     return Err<u32>(StatusError(X_STATUS_UNSUCCESSFUL));
   }
   std::lock_guard lock(mutex_);
-  auto free = std::ranges::find_if(clients_, [](const Client& c) { return !c.in_use; });
+  auto free = std::ranges::find_if(clients_, [](const Client& c) { return !c.in_use && !c.in_flight && !c.retiring; });
   if (free == clients_.end()) {
     return Err<u32>(StatusError(X_STATUS_NO_MEMORY));
   }
@@ -178,45 +214,96 @@ Result<u32> APU::RegisterClient(u32 callback, u32 callback_arg) {
     REXAPU_ERROR("the audio system refused a stream, {}", stream.error().message);
     return Err<u32>(StatusError(X_STATUS_UNSUCCESSFUL));
   }
+  // The original retail system callback already receives its object body.
+  // Preserve the legacy indirection for other callers, but do not allocate
+  // a four-byte surrogate for a callback with a verified direct ABI.
+  u32 ptr = 0;
+  if (!direct_context) {
+    ptr = StateOf(runtime_).GetAddressSpace()->SystemHeapAlloc(0x4);
+    if (!ptr) {
+      audio_->CloseStream(*stream);
+      while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
+             platform::WaitResult::kSuccess) {}
+      return Err<u32>(StatusError(X_STATUS_NO_MEMORY));
+    }
+    *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(ptr) = callback_arg;
+  }
+  *free = {*stream, callback, callback_arg, ptr, true, false, direct_context};
+  free->callback_cpu=callback_cpu;
+  // Publish the driver handle while the worker still holds off on the slot.
+  if (driver_out)
+    *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(driver_out) = 0x41550000u | index;
+  // Publish the fully initialized slot before making credits available.
   semaphore->Release(static_cast<i32>(queued_frames_), nullptr);
-  const u32 ptr = StateOf(runtime_).GetAddressSpace()->SystemHeapAlloc(0x4);
-  *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<be_u32*>(ptr) = callback_arg;
-  *free = {*stream, callback, callback_arg, ptr, true};
   return index;
 }
 
-void APU::UnregisterClient(u32 index) {
+void APU::FinishCallback(u32 index) {
+  std::lock_guard lock(mutex_);
+  auto& client=clients_[index];
+  REX_ASSERT(client.in_flight);
+  client.in_flight=false;
+  if (client.retiring) {
+    if (client.wrapped_callback_arg)
+      StateOf(runtime_).GetAddressSpace()->SystemHeapFree(client.wrapped_callback_arg);
+    client={};
+  }
+}
+
+bool APU::IsClientActive(u32 index) {
+  std::lock_guard lock(mutex_);
+  return index<kMaxClients && clients_[index].in_use && !clients_[index].retiring;
+}
+
+bool APU::UnregisterClient(u32 index) {
   REX_PROFILE_SCOPE("apu");
   std::lock_guard lock(mutex_);
   if (index >= kMaxClients || !clients_[index].in_use) {
-    return;
+    return false;
   }
-  audio_->CloseStream(clients_[index].stream);
-  StateOf(runtime_).GetAddressSpace()->SystemHeapFree(clients_[index].wrapped_callback_arg);
-  clients_[index] = {};
+  auto& client=clients_[index];
+  client.in_use=false;
+  client.retiring=true;
+  client.callback=0;
+  audio_->CloseStream(client.stream);
   platform::Semaphore* semaphore = semaphores_[index].get();
   while (platform::Wait(semaphore, false, std::chrono::milliseconds(0)) ==
          platform::WaitResult::kSuccess) {}
+  // No new invocation is dispatched. Existing callbacks may unregister
+  // themselves, so do not wait on the worker while holding the APU lock.
+  // Retain SDK-owned callback memory and reserve the index until it unwinds.
+  if (!client.in_flight) {
+    if (client.wrapped_callback_arg)
+      StateOf(runtime_).GetAddressSpace()->SystemHeapFree(client.wrapped_callback_arg);
+    client={};
+  }
+  return true;
 }
 
-void APU::SubmitFrame(u32 index, u32 samples_ptr) {
+bool APU::SubmitFrame(u32 index, u32 samples_ptr) {
   REX_PROFILE_SCOPE("apu");
   std::lock_guard lock(mutex_);
   if (index >= kMaxClients || !clients_[index].in_use) {
-    return;
+    return false;
   }
-  const auto* samples =
-      StateOf(runtime_).GetAddressSpace()->TranslateVirtual<const be_f32*>(samples_ptr);
+  constexpr size_t frame_bytes=rex::apu::kAudioFrameSamples*sizeof(be_f32);
+  if (!samples_ptr || u64(samples_ptr)+frame_bytes>0x100000000ull)
+    return false;
+  auto bytes=runtime_.GetGuestMemory().GetReadOnlySpan(samples_ptr,frame_bytes);
+  if (!bytes)return false;
   std::array<f32, rex::apu::kAudioFrameSamples> frame;
-  for (size_t i = 0; i < frame.size(); ++i) {
-    frame[i] = samples[i];
+  for (size_t i=0;i<frame.size();++i) {
+    be_f32 sample;
+    std::memcpy(&sample,bytes->data()+i*sizeof(sample),sizeof(sample));
+    frame[i]=sample;
   }
-  if (auto submitted = audio_->Submit(clients_[index].stream, frame);
-      !submitted && !clients_[index].refused_logged) {
-    clients_[index].refused_logged = true;
-    REXAPU_WARN("the audio system refused a frame for client {}, {}", index,
+  auto submitted=audio_->Submit(clients_[index].stream,frame);
+  if (!submitted && !clients_[index].refused_logged) {
+    clients_[index].refused_logged=true;
+    REXAPU_WARN("the audio system refused a frame for client {}, {}",index,
                 submitted.error().message);
   }
+  return bool(submitted);
 }
 
 u32 APU::GetOutputChannels() const {
