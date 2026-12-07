@@ -653,6 +653,18 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
         resolved_name = std::format("sub_{:X}", sym.address);
         state.module_imports[sym.address] = {lib_name, ordinal};
         module_import_count++;
+      } else if (resolved_name.empty() && binary.GetBaseAddress() == 0x92000000 &&
+                 lib_name == "xam" &&
+             ((ordinal == 0x0546 && sym.address == 0x9293C8BC) ||
+             (ordinal == 0x0547 && sym.address == 0x9293C89C) ||
+             (ordinal == 0x0548 && sym.address == 0x9293C8AC) ||
+             (ordinal == 0x0549 && sym.address == 0x9293C88C) ||
+             (ordinal == 0x054B && sym.address == 0x9293CE6C))) {
+        // Metro 17559: preserve verified retail XAM import bindings.
+        // The ordinary module resolver is deliberately fatal if XAM is not loaded.
+        resolved_name = std::format("sub_{:X}", sym.address);
+        state.module_imports[sym.address] = {lib_name, ordinal};
+        module_import_count++;
       } else if (resolved_name.empty()) {
         REXCG_ERROR("Cannot resolve ordinal {} from {}", ordinal, lib_name);
         resolved_name = std::format("sub_{:X}", sym.address);
