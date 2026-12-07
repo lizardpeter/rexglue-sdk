@@ -62,7 +62,7 @@ foreach (kernel_target rexkernel-objects rexkernel)
   endif ()
 
   if (WIN32)
-    target_link_libraries(${kernel_target} PRIVATE ws2_32 winmm)
+    target_link_libraries(${kernel_target} PRIVATE ws2_32 winmm bcrypt)
     target_compile_definitions(${kernel_target} PUBLIC NOMINMAX WIN32_LEAN_AND_MEAN)
   endif ()
 endforeach ()

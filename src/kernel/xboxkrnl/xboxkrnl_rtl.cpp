@@ -23,6 +23,8 @@
 #include <rex/types.h>
 #include <rex/string/text.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
+#include <cstring>
 #include <rex/kernel/object/module_object.h>
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -52,34 +54,30 @@ constexpr u32 kMaxNtHeaderOffset = 0x10000000;
 }  // namespace
 
 u32 RtlCompareMemory_entry(MappedVoid source1, MappedVoid source2, u32 length) {
-  u8* p1 = source1;
-  u8* p2 = source2;
-
-  // Counts the matching bytes at every position, so memcmp does not apply.
-  u32 c = 0;
-  for (u32 n = 0; n < length; n++, p1++, p2++) {
-    if (*p1 == *p2) {
-      c++;
-    }
+  // Retail 17559 export 011A / 80087DB0: matching prefix bytes.
+  const u8* p1 = source1;
+  const u8* p2 = source2;
+  u32 n = 0;
+  while (n < length && p1[n] == p2[n]) {
+    ++n;
   }
-
-  return c;
+  return n;
 }
 
 u32 RtlCompareMemoryUlong_entry(MappedVoid source, u32 length, u32 pattern) {
-  if (source.GetGuestAddress() % 4 || length % 4) {
+  // Retail 17559 export 011B / 8008859C: matching prefix BYTES,
+  // stopping at first unequal word and ignoring a partial final word.
+  // Unaligned guest pointers retain the existing hosted boundary policy.
+  if (source.GetGuestAddress() % 4) {
     return 0;
   }
-
-  u32 n = 0;
-  for (u32 i = 0; i < (length / 4); i++) {
-    u32 val = source.AsArray<u32>()[i];
-    if (val == pattern) {
-      n++;
+  u32 i = 0;
+  for (; i < length / 4; ++i) {
+    if (static_cast<u32>(source.AsArray<u32>()[i]) != pattern) {
+      break;
     }
   }
-
-  return n;
+  return i * 4;
 }
 
 void RtlFillMemoryUlong_entry(MappedVoid destination, u32 length, u32 pattern) {
@@ -134,7 +132,12 @@ u32 RtlCompareStringN_entry(MappedString string_1, u32 string_1_len, MappedStrin
   int ret = case_insensitive ? rex::string::CompareIgnoreCaseN(string_1, string_2, len)
                              : std::strncmp(string_1, string_2, len);
 
-  return ret;
+  // Retail 17559 returns the length difference after an equal common prefix.
+  // Preserve the existing terminated-string policy for embedded NULs.
+  if (ret || (len && std::memchr(static_cast<const char*>(string_1), 0, len))) {
+    return static_cast<u32>(ret);
+  }
+  return len1 - len2;
 }
 
 void RtlInitAnsiString_entry(GuestPtrT<X_ANSI_STRING> destination, MappedString source) {
@@ -179,6 +182,36 @@ void RtlFreeUnicodeString_entry(GuestPtrT<X_UNICODE_STRING> string) {
   string->Reset();
 }
 
+// Counted byte strings: do not use strlen and do not reserve a byte for a
+// terminator. The original caller owns the buffer and length metadata.
+u32 RtlAppendStringToString_entry(u32 destination, u32 source) {
+  if (!destination || !source) return X_STATUS_INVALID_PARAMETER;
+  auto& memory=kernel::GetCurrent().GetGuestMemory();
+  auto dst=memory.Load<X_ANSI_STRING>(destination);
+  auto src=memory.Load<X_ANSI_STRING>(source);
+  if (!dst || !src || !memory.GetWritableSpan(destination,sizeof(X_ANSI_STRING)))
+    return X_STATUS_ACCESS_VIOLATION;
+  const u32 used=dst->length, capacity=dst->maximum_length, count=src->length;
+  if (used>capacity || count>static_cast<u32>(src->maximum_length))
+    return X_STATUS_INVALID_PARAMETER;
+  if (count>capacity-used) return X_STATUS_BUFFER_TOO_SMALL;
+  if (!count) return X_STATUS_SUCCESS;
+  const u32 dst_base=dst->pointer, src_base=src->pointer;
+  if (!dst_base || !src_base || u64{dst_base}+used+count>0x100000000ull)
+    return X_STATUS_ACCESS_VIOLATION;
+  const u32 target=dst_base+used;
+  // A malformed destination must not overwrite its own descriptor.
+  if (u64{target}<u64{destination}+sizeof(X_ANSI_STRING) &&
+      u64{destination}<u64{target}+count) return X_STATUS_INVALID_PARAMETER;
+  const auto input=memory.GetReadOnlySpan(src_base,count);
+  const auto output=memory.GetWritableSpan(target,count);
+  if (!input || !output) return X_STATUS_ACCESS_VIOLATION;
+  std::memmove(output->data(),input->data(),count);
+  dst->length=static_cast<u16>(used+count);
+  if (!memory.Store(destination,*dst)) return X_STATUS_ACCESS_VIOLATION;
+  return X_STATUS_SUCCESS;
+}
+
 void RtlCopyString_entry(GuestPtrT<X_ANSI_STRING> destination, GuestPtrT<X_ANSI_STRING> source) {
   if (!source) {
     destination->length = 0;
@@ -203,11 +236,18 @@ void RtlCopyUnicodeString_entry(GuestPtrT<X_UNICODE_STRING> destination,
   }
 
   auto length = std::min(destination->maximum_length, source->length);
-  if (length > 0) {
+  // Retail 17559 writes a UTF-16 terminator when spare capacity permits.
+  const bool terminate = static_cast<u32>(destination->maximum_length) >= static_cast<u32>(length) + 2;
+  if (length > 0 || terminate) {
     auto dst_buf =
         kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(destination->pointer);
-    auto src_buf = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(source->pointer);
-    std::memcpy(dst_buf, src_buf, length);
+    if (length > 0) {
+      auto src_buf = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(source->pointer);
+      std::memcpy(dst_buf, src_buf, length);
+    }
+    if (terminate) {
+      std::memset(dst_buf + static_cast<u32>(length), 0, 2);
+    }
   }
   destination->length = length;
 }
@@ -613,7 +653,7 @@ void __C_specific_handler_entry() {
   REX_KERNEL_STUB("__C_specific_handler");
 }
 
-REX_EXPORT_STUB(__imp__RtlAppendStringToString);
+REX_EXPORT(__imp__RtlAppendStringToString, rex::kernel::xboxkrnl::RtlAppendStringToString_entry)
 REX_EXPORT_STUB(__imp__RtlAppendUnicodeStringToString);
 REX_EXPORT_STUB(__imp__RtlAppendUnicodeToString);
 REX_EXPORT_STUB(__imp__RtlCompareUnicodeString);

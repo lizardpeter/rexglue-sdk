@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string_view>
+#include <vector>
 
 #include <rex/filesystem/file_stat.h>
 #include <rex/filesystem/file_open.h>
@@ -36,7 +37,8 @@ class NodeFile final : public IFile {
    * @param access The access bits, generic bits expanded.
    * @param stream The provider stream.
    */
-  NodeFile(Node& node, Access access, std::unique_ptr<NodeStream> stream);
+  NodeFile(Node& node, Access access, std::unique_ptr<NodeStream> stream,
+           std::vector<FileStat> child_mounts = {});
 
   /** Closes the stream, then releases the node, which deletes it when delete on close is set. */
   ~NodeFile() override;
@@ -62,6 +64,8 @@ class NodeFile final : public IFile {
   Node* node_;
   Access access_;
   std::unique_ptr<NodeStream> stream_;
+  // Mount namespace snapshot taken when this handle was opened.
+  std::vector<FileStat> child_mounts_;
 };
 
 /** A walk of the children of a directory node. */
@@ -73,19 +77,21 @@ class NodeDirectory final : public IDirectory {
    * @param node The directory. The walk keeps it and its provider alive.
    * @param pattern The wildcard pattern, empty for every child.
    */
-  NodeDirectory(Node& node, std::string_view pattern);
+  NodeDirectory(Node& node, std::string_view pattern, std::vector<FileStat> child_mounts = {});
 
   ~NodeDirectory() override;
 
   [[nodiscard]] std::optional<FileStat> Next() override;
-  void Restart() override { index_ = 0; }
-  [[nodiscard]] u64 GetPosition() const override { return index_; }
+  void Restart() override { index_ = mount_index_ = 0; }
+  [[nodiscard]] u64 GetPosition() const override { return index_ + mount_index_; }
 
  private:
   std::shared_ptr<Provider> provider_;
   Node* node_;
   WildcardMatcher matcher_;
   size_t index_ = 0;
+  std::vector<FileStat> child_mounts_;
+  size_t mount_index_ = 0;
 };
 
 }  // namespace rex::filesystem

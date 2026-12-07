@@ -97,7 +97,16 @@ REX_EXPORT_STUB(__imp__DrvSetSysReqCallback);
 REX_EXPORT_STUB(__imp__DrvSetUserBindingCallback);
 REX_EXPORT_STUB(__imp__DrvSetContentStorageCallback);
 REX_EXPORT_STUB(__imp__DrvSetAutobind);
-REX_EXPORT_STUB(__imp__DrvGetContentStorageNotification);
+namespace rex::kernel::xboxkrnl {
+u32 DrvGetContentStorageNotification_entry([[maybe_unused]] u32 notification_address) {
+  // Retail 17559 checks its queue before touching the caller's destination
+  // and returns STATUS_NO_MORE_ENTRIES at 8012BDD8 when the queue is empty.
+  // The hosted runtime has no content-device notification producer yet.
+  return 0x8000001Au;
+}
+}  // hosted storage notification namespace
+REX_EXPORT(__imp__DrvGetContentStorageNotification,
+           rex::kernel::xboxkrnl::DrvGetContentStorageNotification_entry)
 REX_EXPORT_STUB(__imp__DrvXenonButtonPressed);
 REX_EXPORT_STUB(__imp__DrvBindToUser);
 REX_EXPORT_STUB(__imp__DrvSetDeviceConfigChangeCallback);

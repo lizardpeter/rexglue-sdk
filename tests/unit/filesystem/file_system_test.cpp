@@ -382,3 +382,99 @@ REX_TEST_CASE("the game partition is read only", "[filesystem][mounts]") {
   CHECK_FALSE(created);
   CHECK_FALSE(std::filesystem::exists(fixture.GetTemp() / "game" / "new.txt"));
 }
+
+
+REX_TEST_CASE_METHOD(Fixture, "Metro explicit content mount supports relative opens",
+                     "[metro_profile_mount]") {
+  const auto firmware = GetTemp() / "firmware";
+  const auto storage = GetTemp() / "storage";
+  WriteHost(firmware / "dash.xex", "original");
+  WriteHost(firmware / "Content" / "shadowed.bin", "never exposed");
+  WriteHost(storage / "profile" / "fixture.bin", "local");
+  auto& fs = GetFileSystem();
+  REQUIRE(fs.Mount({"\\Device\\Harddisk0\\Partition1", ProviderType::kHostDirectory,
+                    firmware, MountFlags::kNone, {}}));
+  REQUIRE(fs.Mount({"\\Device\\MetroProfileContent", ProviderType::kHostDirectory,
+                    storage, MountFlags::kWritable, {}}));
+  REQUIRE(fs.Link("game:", "\\Device\\Harddisk0\\Partition1"));
+  REQUIRE(fs.Link("\\Device\\Harddisk0\\Partition1\\Content",
+                  "\\Device\\MetroProfileContent"));
+  auto partition = Open("game:");
+  auto absolute = Open("game:\\Content");
+  CHECK(absolute.file->GetInfo().absolute_path == "\\Device\\MetroProfileContent");
+  auto content = fs.OpenRelative(*partition.file, "Content", {});
+  REQUIRE(content);
+  auto file = fs.OpenRelative(*content->file, "profile\\fixture.bin", {});
+  REQUIRE(file);
+  CHECK(ReadText(*file->file) == "local");
+  auto nested = fs.OpenRelative(*partition.file, "Content\\profile\\fixture.bin", {});
+  REQUIRE(nested);
+  CHECK(ReadText(*nested->file) == "local");
+  auto created = fs.OpenRelative(*partition.file, "Content\\profile\\new.bin",
+      {.disposition = Disposition::kCreate, .access = Access::kWriteAccess});
+  REQUIRE(created);
+  CHECK(std::filesystem::exists(storage / "profile" / "new.bin"));
+  // XAM can commit a temporary profile/cache file with a partition-relative
+  // rename. The source is already in the Content mount; do not reject it
+  // simply because the caller's root handle belongs to the firmware mount.
+  REQUIRE(fs.Rename(*created->file, "Content\\profile\\final.bin", false, partition.file.get()));
+  CHECK_FALSE(std::filesystem::exists(storage / "profile" / "new.bin"));
+  CHECK(std::filesystem::exists(storage / "profile" / "final.bin"));
+  CHECK_FALSE(fs.Rename(*created->file, "forbidden.bin", false, partition.file.get()));
+  CHECK_FALSE(std::filesystem::exists(firmware / "forbidden.bin"));
+  CHECK_FALSE(fs.Rename(*created->file, "ContentOther\\final.bin", false, partition.file.get()));
+  CHECK_FALSE(std::filesystem::exists(firmware / "Content" / "profile" / "final.bin"));
+  CHECK_FALSE(std::filesystem::exists(firmware / "Content" / "profile" / "new.bin"));
+  CHECK_FALSE(fs.OpenRelative(*partition.file, "forbidden.bin",
+      {.disposition = Disposition::kCreate, .access = Access::kWriteAccess}));
+  CHECK(ReadText(*Open("game:\\dash.xex").file) == "original");
+  CHECK_FALSE(fs.OpenRelative(*partition.file, "ContentOther\\fixture.bin", {}));
+  // Directory enumeration must expose the actual Content alias, not just
+  // make explicit opens work. Both the VFS and open-handle APIs are tested.
+  auto check_listing = [](auto& listing) {
+    REQUIRE(listing);
+    auto entry = (*listing)->Next();
+    REQUIRE(entry);
+    CHECK(entry->name == "Content");
+    CHECK(entry->absolute_path == "\\Device\\Harddisk0\\Partition1\\Content");
+    CHECK(rex::HasFlags(entry->attributes, rex::filesystem::FileAttributes::kDirectory));
+    CHECK_FALSE((*listing)->Next());
+    (*listing)->Restart();
+    CHECK((*listing)->GetPosition() == 0);
+    REQUIRE((*listing)->Next());
+    CHECK_FALSE((*listing)->Next());
+  };
+  auto handle_listing = partition.file->List("cOnT*");
+  check_listing(handle_listing);
+  auto path_listing = fs.List("game:", "Content");
+  check_listing(path_listing);
+  auto no_match = partition.file->List("ContentOther");
+  REQUIRE(no_match);
+  CHECK_FALSE((*no_match)->Next());
+  // Shadowed physical directory must not duplicate the writable alias.
+  auto fresh = Open("game:");
+  auto all = fresh.file->List("");
+  REQUIRE(all);
+  unsigned count = 0;
+  while (auto item = (*all)->Next()) if (item->name == "Content") ++count;
+  CHECK(count == 1);
+  CHECK_FALSE(fs.Open("game:\\Content\\shadowed.bin", {}));
+  CHECK(ReadText(*Open("game:\\Content\\profile\\fixture.bin").file) == "local");
+  // A real nested mount (not a symbolic link) must be discoverable from
+  // its physical parent while preserving registration precedence.
+  REQUIRE(fs.Mount({"\\Device\\Harddisk0", ProviderType::kNull, {},
+                    MountFlags::kWritable, {"\\Partition0"}}));
+  CHECK_FALSE(fs.Stat("\\Device"));
+  REQUIRE(fs.Stat("\\Device\\Harddisk0"));
+  auto disk=Open("\\Device\\Harddisk0");
+  CHECK(disk.file->GetInfo().absolute_path=="\\Device\\Harddisk0");
+  auto parts=disk.file->List("Partition1");
+  REQUIRE(parts);
+  auto partition_entry=(*parts)->Next();
+  REQUIRE(partition_entry);
+  CHECK(partition_entry->name=="Partition1");
+  CHECK_FALSE((*parts)->Next());
+  auto relative_partition=fs.OpenRelative(*disk.file,"Partition1",{});
+  REQUIRE(relative_partition);
+  CHECK(relative_partition->file->GetInfo().absolute_path=="\\Device\\Harddisk0\\Partition1");
+}

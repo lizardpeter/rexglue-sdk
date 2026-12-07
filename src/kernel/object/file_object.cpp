@@ -19,17 +19,28 @@
 #include <rex/memory.h>
 #include <rex/kernel/heap.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
 #include <rex/kernel/object/object_table.h>
 #include <rex/kernel/object/io_completion_object.h>
 #include <rex/kernel/object/file_object.h>
 #include <rex/platform/sync.h>
 
 #include <span>
+#include <algorithm>
+#include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include "kernel/title_state.h"
 
 namespace rex::kernel {
 
 namespace {
+
+static bool IsMetroUIResource(std::string_view name) {
+  return name.ends_with(".xtt") || name.ends_with(".XTT") ||
+         name.ends_with(".xzp") || name.ends_with(".XZP") ||
+         name.ends_with(".xur") || name.ends_with(".XUR");
+}
 
 void NotifyIOCompletionPorts(TitleRuntime& runtime, FileObject& file,
                              IONotification& notification) {
@@ -43,7 +54,8 @@ void NotifyIOCompletionPorts(TitleRuntime& runtime, FileObject& file,
     auto pin = runtime.GetObjectTable().Get<IOCompletionObject>(port.second);
     if (pin) {
       notification.key = port.first;
-      pin->Queue(notification);
+      if (!pin->Queue(notification))
+        REXSYS_WARN("IO completion port is full; file notification not delivered");
     }
   }
 }
@@ -82,6 +94,11 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
             buffer_physical_heap->QueryRangeAccess(buffer_address, buffer_guest_high_address) !=
                 memory::PageAccess::kReadWrite) {
           result = X_STATUS_ACCESS_VIOLATION;
+        } else if (!buffer_physical_heap &&
+                   !runtime.GetGuestMemory().GetWritableSpan(buffer_address, buffer_length)) {
+          // Keep the physical coherence path intact; virtual writes must
+          // also be checked instead of faulting in the hosted file provider.
+          result = X_STATUS_ACCESS_VIOLATION;
         } else {
           auto read = file->Read(
               std::span<u8>(buffer_physical_heap
@@ -100,16 +117,21 @@ X_STATUS FileObject::ReadInternal(TitleRuntime& runtime, u32 buffer_address, u32
               buffer_physical_heap->TriggerCallbacks(buffer_address, buffer_length, true, true);
             }
 
-            if (byte_offset) {
-              position_ = byte_offset;
-            }
-            position_ += bytes_read;
+            position_ = byte_offset + bytes_read;
           }
         }
       }
     }
   }
 
+  if (std::getenv("X360_METRO_BOOT") && IsMetroUIResource(file->GetInfo().name)) {
+    static std::atomic_uint count{0};
+    const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+    if(n<=96 || (n & (n-1))==0)
+      REXSYS_INFO("METRO_UI_FILE name={} size={} offset={} requested={} actual={} status={:08X} count={}",
+                  file->GetInfo().name,file->GetInfo().size,byte_offset,buffer_length,
+                  bytes_read,static_cast<u32>(result),n);
+  }
   if (out_bytes_read) {
     *out_bytes_read = static_cast<u32>(bytes_read);
   }
@@ -146,12 +168,17 @@ FileObject::~FileObject() {
 X_STATUS FileObject::QueryDirectory(TitleRuntime&, X_FILE_DIRECTORY_INFORMATION* out_info,
                                     size_t length, std::string_view file_name, bool restart) {
   std::lock_guard<std::mutex> lock(file_lock);
-  REX_ASSERT(out_info != nullptr);
+  if (!out_info) return X_STATUS_ACCESS_VIOLATION;
+  if (length<offsetof(X_FILE_DIRECTORY_INFORMATION,file_name))
+    return X_STATUS_INFO_LENGTH_MISMATCH;
+  if (!HasFlags(file->GetInfo().attributes,filesystem::FileAttributes::kDirectory))
+    return X_STATUS_NOT_A_DIRECTORY;
 
   std::optional<filesystem::FileStat> entry;
 
   if (!file_name.empty()) {
-    REX_ASSERT(rex::string::utf8_find_any_of(file_name, "\\") == std::string_view::npos);
+    if (file_name.find_first_of("\\/")!=std::string_view::npos)
+      return X_STATUS_INVALID_PARAMETER;
     SetFindPattern(file_name);
     entry = FindNext();
     if (!entry) {
@@ -162,18 +189,23 @@ X_STATUS FileObject::QueryDirectory(TitleRuntime&, X_FILE_DIRECTORY_INFORMATION*
     if (started) {
       SetFindPattern({});
     } else if (restart) {
+      pending_directory_entry.reset();
       find->Restart();
     }
-    entry = FindNext();
+    if (pending_directory_entry) {
+      entry=std::move(pending_directory_entry);
+      pending_directory_entry.reset();
+    } else {
+      entry=FindNext();
+    }
     if (!entry) {
       return started ? X_STATUS_NO_SUCH_FILE : X_STATUS_NO_MORE_FILES;
     }
   }
 
-  auto end = reinterpret_cast<u8*>(out_info) + length;
-  const std::string& entry_name = entry->name;
-  if (reinterpret_cast<u8*>(&out_info->file_name[0]) + entry_name.size() > end) {
-    REX_ASSERT_ALWAYS("Buffer overflow?");
+  const std::string& entry_name=entry->name;
+  if (entry_name.size()>length-offsetof(X_FILE_DIRECTORY_INFORMATION,file_name)) {
+    pending_directory_entry=std::move(entry);
     return X_STATUS_BUFFER_OVERFLOW;
   }
 
@@ -205,27 +237,32 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
   std::lock_guard<std::mutex> lock(file_lock);
   X_STATUS result = X_STATUS_SUCCESS;
 
-  be_u32* segments = reinterpret_cast<be_u32*>(
-      StateOf(runtime).GetAddressSpace()->TranslateVirtual(segments_address));
-
-  u32 page_size = kPageSize4KiB;
+  auto& guest=runtime.GetGuestMemory();
+  constexpr u32 page_size=kPageSize4KiB;
+  const u64 count=(u64{length}+page_size-1)/page_size;
+  if (count && (!segments_address ||
+      !guest.GetReadOnlySpan(segments_address,count*sizeof(be_u32)))) {
+    if (out_bytes_read) *out_bytes_read=0;
+    return X_STATUS_ACCESS_VIOLATION;
+  }
+  u32 segment_index=0;
 
   u32 read_total = 0;
   u32 read_remain = length;
   while (read_remain) {
-    u32 read_length = read_remain;
-    u32 read_buffer = *segments;
-    if (read_length > page_size) {
-      read_length = page_size;
-      segments++;
+    const u32 read_length=std::min(read_remain,page_size);
+    const auto segment=guest.Load<be_u32>(segments_address+segment_index*sizeof(be_u32));
+    if (!segment || !static_cast<u32>(*segment)) {
+      result=X_STATUS_ACCESS_VIOLATION;
+      break;
     }
+    const u32 read_buffer=*segment;
+    ++segment_index;
 
     u32 bytes_read = 0;
     result = ReadInternal(
         runtime, read_buffer, read_length,
-        byte_offset ? ((byte_offset != ~u64{0} && byte_offset != ~u64{1}) ? byte_offset + read_total
-                                                                          : byte_offset)
-                    : -1,
+        byte_offset==~u64{0} ? byte_offset : byte_offset+read_total,
         &bytes_read, apc_context, false);
 
     if (result != X_STATUS_SUCCESS) {
@@ -233,6 +270,7 @@ X_STATUS FileObject::ReadScatter(TitleRuntime& runtime, u32 segments_address, u3
     }
 
     read_total += bytes_read;
+    if (bytes_read < read_length) break; // stop at a short read/EOF
     read_remain -= read_length;
   }
 
@@ -271,7 +309,7 @@ X_STATUS FileObject::Write(TitleRuntime& runtime, u32 buffer_address, u32 buffer
     result = ToXStatus(written.error());
   }
   if (XSUCCEEDED(result)) {
-    position_ += bytes_written;
+    position_ = byte_offset + bytes_written;
   }
 
   IONotification notify;
@@ -355,6 +393,7 @@ void FileObject::SetPosition(u64 value) {
 }
 
 void FileObject::SetFindPattern(std::string_view pattern) {
+  pending_directory_entry.reset();
   auto listing = file->List(pattern);
   find = listing ? std::move(*listing) : nullptr;
 }

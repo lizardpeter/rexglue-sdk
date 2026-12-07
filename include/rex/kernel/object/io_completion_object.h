@@ -19,7 +19,7 @@
 
 #include <memory>
 #include <mutex>
-#include <queue>
+#include <deque>
 
 #include <rex/assert.h>
 #include <rex/kernel/object/object.h>
@@ -54,12 +54,12 @@ struct IOCompletionObject {
 
   std::mutex notification_lock;
   /** Completed requests in arrival order, one per release of notification_semaphore. */
-  std::queue<IONotification> notifications;
+  std::deque<IONotification> notifications;
   /** Counts the queued notifications, waited on to receive the next one. */
   std::unique_ptr<rex::platform::Semaphore> notification_semaphore;
 
-  /** Queues a notification and wakes one waiter. */
-  REX_KERNEL_API void Queue(const IONotification& notification);
+  /** Queues a notification and wakes one waiter; false if full. */
+  REX_KERNEL_API bool Queue(const IONotification& notification);
 
   /**
    * Waits for a notification and dequeues it.

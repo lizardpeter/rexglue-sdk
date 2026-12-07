@@ -1,6 +1,9 @@
 #include "filesystem/node_file.h"
 
 #include <format>
+#include <algorithm>
+#include <utility>
+#include <rex/string/text.h>
 
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_stat.h>
@@ -11,11 +14,12 @@
 
 namespace rex::filesystem {
 
-NodeFile::NodeFile(Node& node, Access access, std::unique_ptr<NodeStream> stream)
+NodeFile::NodeFile(Node& node, Access access, std::unique_ptr<NodeStream> stream,
+                   std::vector<FileStat> child_mounts)
     : provider_(node.GetProvider().shared_from_this()),
       node_(&node),
       access_(access),
-      stream_(std::move(stream)) {
+      stream_(std::move(stream)), child_mounts_(std::move(child_mounts)) {
   node_->AddOpen();
 }
 
@@ -70,15 +74,16 @@ Result<std::unique_ptr<IDirectory>> NodeFile::List(std::string_view pattern) {
         BuildError(FileSystemError::kNotDirectory,
                    std::format("'{}' is not a directory", node_->GetAbsolutePath())));
   }
-  return std::unique_ptr<IDirectory>(std::make_unique<NodeDirectory>(*node_, pattern));
+  return std::unique_ptr<IDirectory>(std::make_unique<NodeDirectory>(*node_, pattern, child_mounts_));
 }
 
 Result<std::span<const u8>> NodeFile::View() {
   return stream_->View();
 }
 
-NodeDirectory::NodeDirectory(Node& node, std::string_view pattern)
-    : provider_(node.GetProvider().shared_from_this()), node_(&node), matcher_(pattern) {
+NodeDirectory::NodeDirectory(Node& node, std::string_view pattern, std::vector<FileStat> child_mounts)
+    : provider_(node.GetProvider().shared_from_this()), node_(&node), matcher_(pattern),
+      child_mounts_(std::move(child_mounts)) {
   node_->AddOpen();
 }
 
@@ -87,11 +92,18 @@ NodeDirectory::~NodeDirectory() {
 }
 
 std::optional<FileStat> NodeDirectory::Next() {
-  Node* child = node_->IterateChildren(matcher_, &index_);
-  if (!child) {
-    return std::nullopt;
+  while (Node* child = node_->IterateChildren(matcher_, &index_)) {
+    auto info = child->GetInfo();
+    // A physical name hidden by a mount alias is never returned twice.
+    if (!std::ranges::any_of(child_mounts_, [&](const auto& mount) {
+          return string::utf8_equal_case(mount.name, info.name);
+        })) return info;
   }
-  return child->GetInfo();
+  while (mount_index_ < child_mounts_.size()) {
+    const auto& entry = child_mounts_[mount_index_++];
+    if (matcher_.Match(entry.name)) return entry;
+  }
+  return std::nullopt;
 }
 
 }  // namespace rex::filesystem

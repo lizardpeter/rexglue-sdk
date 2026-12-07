@@ -159,6 +159,9 @@ class IFileSystem : public NonCopyable {
 
   /** Returns the volume of the mount that owns a path, or kNoMount. */
   [[nodiscard]] virtual Result<VolumeStat> GetVolume(std::string_view path) = 0;
+
+  /** Translates a matching link prefix while preserving the remaining guest path. */
+  [[nodiscard]] virtual std::optional<std::string> TranslateLink(std::string_view path) const = 0;
 };
 
 }  // namespace rex::filesystem

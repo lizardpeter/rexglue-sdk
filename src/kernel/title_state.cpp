@@ -442,6 +442,10 @@ void TitleState::Shutdown() {
     file_system_->Clear();
     file_system_.reset();
   }
+  {
+    std::lock_guard lock(metro_utility_device_mutex);
+    metro_utility_devices.clear(); // address space is destroyed below
+  }
   delete guest_memory_;
   guest_memory_ = nullptr;
   heap.Shutdown();

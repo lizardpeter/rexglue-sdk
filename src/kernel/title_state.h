@@ -168,6 +168,10 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
 
   GuestMemory& GetGuestMemory() const { return *guest_memory_; }
 
+  // Only allocations owned by the compatibility IoCreateDevice export.
+  std::mutex metro_utility_device_mutex;
+  std::unordered_map<u32,u32> metro_utility_devices;
+
   /**
    * @return The file system, null before Load.
    */

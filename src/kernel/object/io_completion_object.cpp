@@ -26,11 +26,15 @@ IOCompletionObject::IOCompletionObject() {
   REX_ASSERT(notification_semaphore != nullptr);
 }
 
-void IOCompletionObject::Queue(const IONotification& notification) {
+bool IOCompletionObject::Queue(const IONotification& notification) {
   std::unique_lock<std::mutex> lock(notification_lock);
-
-  notifications.push(notification);
-  notification_semaphore->Release(1, nullptr);
+  if (notifications.size() >= kMaxNotifications) return false;
+  notifications.push_back(notification);
+  if (!notification_semaphore->Release(1, nullptr)) {
+    notifications.pop_back();
+    return false;
+  }
+  return true;
 }
 
 bool IOCompletionObject::Wait(u64 wait_ticks, IONotification* notify) {
@@ -41,7 +45,7 @@ bool IOCompletionObject::Wait(u64 wait_ticks, IONotification* notify) {
     REX_ASSERT(!notifications.empty());
 
     *notify = notifications.front();
-    notifications.pop();
+    notifications.pop_front();
 
     return true;
   }

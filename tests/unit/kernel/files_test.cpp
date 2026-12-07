@@ -1266,3 +1266,1103 @@ REX_TEST_CASE("files: GetFileAttributesExA on a missing file sets the last error
     CHECK(CallingThread(c).GetLastError() == NtToDos(rex::kernel::X_STATUS_OBJECT_NAME_NOT_FOUND));
   });
 }
+
+
+// Authored Metro runtime regression cases using the pinned SDK's actual
+// guest-thread, export-call, mapped memory and filesystem fixture.
+REX_TEST_CASE("metro_io_runtime: device controls reject unsupported and invalid buffers",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root, "device.bin", 32);
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 handle_ptr = c.Alloc(4);
+    const u32 iosb = c.Alloc(8);
+    REQUIRE(c.Kernel("NtCreateFile",
+        {handle_ptr, kReadWriteAccess, c.AllocAttributes("scratch:\\device.bin"),
+         iosb, 0, 0, 3, 1, 0x20}) == 0);
+    const u32 handle = c.Load32(handle_ptr);
+    const u32 output = rex::test::PutFilled(c, 32);
+    const u32 input = rex::test::PutFilled(c, 32);
+    const u32 event = NewEvent(c);
+    auto reset = [&] {
+      c.Store32(iosb, 0x12345678);
+      c.Store32(iosb+4, 0xabcdef01);
+      c.Store32(output, 0xdeadbeef);
+      c.Store32(output+4, 0xcafebabe);
+    };
+    auto unchanged = [&] {
+      CHECK(c.Load32(iosb) == 0x12345678);
+      CHECK(c.Load32(iosb+4) == 0xabcdef01);
+      CHECK(c.Load32(output) == 0xdeadbeef);
+      CHECK(c.Load32(output+4) == 0xcafebabe);
+      CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) ==
+            rex::kernel::X_STATUS_TIMEOUT);
+    };
+    reset();
+    for (u32 code : {0x4D028u, 0x24010u, 0x2D000Cu, 0xFFFFFFFFu}) {
+      CHECK(c.Kernel("NtDeviceIoControlFile",
+            {handle, event, 0, 0, iosb, code, input, 32, output, 32}) ==
+            rex::kernel::X_STATUS_NOT_SUPPORTED);
+      unchanged();
+    }
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, event, 0, 0, iosb, 0x70000, 0, 0, output, 4}) ==
+          rex::kernel::X_STATUS_BUFFER_TOO_SMALL);
+    unchanged();
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, event, 0, 0, iosb, 0x70000, 0, 0, 0, 8}) ==
+          rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, event, 0, 0, iosb, 0x70000, 0, 0, iosb, 8}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    unchanged();
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, 0x1234, 0, 0, iosb, 0x70000, 0, 0, output, 8}) ==
+          rex::kernel::X_STATUS_INVALID_HANDLE);
+    unchanged();
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, event, 0, 0, iosb, 0x70000, 0, 0, output, 8}) == 0);
+    CHECK(c.Load32(output) == 0x7f8);
+    CHECK(c.Load32(output+4) == 512);
+    CHECK(c.Load32(iosb) == 0);
+    CHECK(c.Load32(iosb+4) == 8);
+    CHECK(c.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, c.AllocQuad(0)}) == 0);
+    CHECK(c.Kernel("NtDeviceIoControlFile",
+          {handle, 0, 0, 0, iosb, 0x74004, 0, 0, output, 16}) == 0);
+    CHECK(c.Load32(output) == 0);
+    CHECK(c.Load32(output+4) == 0);
+    CHECK(c.Load32(output+8) == 0);
+    CHECK(c.Load32(output+12) == 0xff000);
+    CHECK(c.Load32(iosb+4) == 16);
+    CHECK(c.Kernel("NtClose", {event}) == 0);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: explicit read and write positions own the shared cursor",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root / "scratch");
+    std::ofstream out(root / "scratch" / "cursor.bin", std::ios::binary);
+    const char bytes[16] = {0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15};
+    out.write(bytes,sizeof(bytes));
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 h = c.Alloc(4), iosb = c.Alloc(8), data = c.Alloc(16);
+    REQUIRE(c.Kernel("NtCreateFile",
+        {h, kReadWriteAccess, c.AllocAttributes("scratch:\\cursor.bin"),
+         iosb, 0, 0, 3, 1, 0x20}) == 0);
+    const u32 handle=c.Load32(h);
+    auto read = [&](u32 offset) {
+      return c.Kernel("NtReadFile", {handle,0,0,0,iosb,data,4,offset});
+    };
+    REQUIRE(read(c.AllocQuad(8)) == 0);
+    CHECK(c.Load32(data) == 0x08090a0b);
+    REQUIRE(read(c.AllocQuad(0)) == 0);
+    CHECK(c.Load32(data) == 0x00010203);
+    REQUIRE(read(0) == 0);
+    CHECK(c.Load32(data) == 0x04050607);
+    c.Store32(data,0xdeadbeef);
+    REQUIRE(c.Kernel("NtWriteFile", {handle,0,0,0,iosb,data,4,c.AllocQuad(0)}) == 0);
+    REQUIRE(read(0) == 0);
+    CHECK(c.Load32(data) == 0x04050607);
+    REQUIRE(read(c.AllocQuad(0)) == 0);
+    CHECK(c.Load32(data) == 0xdeadbeef);
+    // A failed pointer check must not consume the file cursor.
+    CHECK(c.Kernel("NtReadFile", {handle,0,0,0,iosb,data,4,0xFFFFFFFC}) ==
+          rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtReadFile", {handle,0,0,0,0xFFFFFFFC,data,4,0}) ==
+          rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    REQUIRE(read(0) == 0);
+    CHECK(c.Load32(data) == 0x04050607);
+    CHECK(c.Kernel("NtClose", {handle}) == 0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: checked create arguments and honest dismount status",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root, "storage.bin", 32);
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 h=c.Alloc(4), iosb=c.Alloc(8);
+    const u32 attrs=c.AllocAttributes("scratch:\\storage.bin");
+    const u32 name=c.Load32(attrs+4);
+    auto open=[&](u32 out,u32 attributes,u32 status) {
+      return c.Kernel("NtCreateFile",
+          {out,kReadWriteAccess,attributes,status,0,0,3,1,0x20});
+    };
+    auto unchanged=[&] {
+      CHECK(c.Load32(h)==0xdeadbeef);
+      CHECK(c.Load32(iosb)==0x12345678);
+      CHECK(c.Load32(iosb+4)==0xabcdef01);
+    };
+    c.Store32(h,0xdeadbeef); c.Store32(iosb,0x12345678);
+    c.Store32(iosb+4,0xabcdef01);
+    CHECK(open(0,attrs,iosb)==rex::kernel::X_STATUS_INVALID_PARAMETER);
+    unchanged();
+    CHECK(open(0xfffffffc,attrs,iosb)==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    CHECK(open(h,0xfffffffc,iosb)==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    CHECK(open(h,attrs,0xfffffffc)==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    CHECK(open(iosb,attrs,iosb)==rex::kernel::X_STATUS_INVALID_PARAMETER);
+    unchanged();
+    c.Store32(attrs+4,0xfffffffc);
+    CHECK(open(h,attrs,iosb)==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    c.Store32(attrs+4,name);
+    const u32 name_header=c.Load32(name);
+    const u32 name_data=c.Load32(name+4);
+    c.Store32(name,0x00020001);
+    CHECK(open(h,attrs,iosb)==rex::kernel::X_STATUS_INVALID_PARAMETER);
+    unchanged();
+    c.Store32(name,name_header);
+    c.Store32(name+4,0xfffffffc);
+    CHECK(open(h,attrs,iosb)==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    unchanged();
+    c.Store32(name+4,name_data);
+    REQUIRE(open(h,attrs,iosb)==0);
+    const u32 handle=c.Load32(h);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle",{0x1234})==
+          rex::kernel::X_STATUS_INVALID_HANDLE);
+    const u32 event=NewEvent(c);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle",{event})==
+          rex::kernel::X_STATUS_OBJECT_TYPE_MISMATCH);
+    CHECK(c.Kernel("IoDismountVolumeByFileHandle",{handle})==
+          rex::kernel::X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Kernel("IoDismountVolumeByName",{0})==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("IoDismountVolumeByName",{0xfffffffc})==
+          rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    // Dismount failure must not invalidate a live file.
+    const u32 data=c.Alloc(4);
+    CHECK(c.Kernel("NtReadFile",{handle,0,0,0,iosb,data,4,0})==0);
+    CHECK(c.Kernel("NtClose",{event})==0);
+    CHECK(c.Kernel("NtClose",{handle})==0);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: empty storage stream preserves the destination",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 notification = c.Alloc(32);
+    for (u32 offset = 0; offset < 32; offset += 4)
+      c.Store32(notification + offset, 0x12340000u + offset);
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const u32 status = c.Kernel("DrvGetContentStorageNotification", {notification});
+      CHECK(status == 0x8000001Au);
+      CHECK((status & 0x80000000u) != 0);
+      for (u32 offset = 0; offset < 32; offset += 4)
+        CHECK(c.Load32(notification + offset) == 0x12340000u + offset);
+    }
+    CHECK(c.Kernel("DrvGetContentStorageNotification", {0}) == 0x8000001Au);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: isolated writable cache via physical path and game alias",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root/"cache-provider");
+    std::ofstream(root/"immutable.bin",std::ios::binary) << "firmware";
+  });
+  namespace fs=rex::filesystem;
+  auto& mounts=fixture.GetRuntime().GetFileSystem();
+  REQUIRE(mounts.Mount({"\\Device\\MetroHddCache",fs::ProviderType::kHostDirectory,
+                        fixture.GetRoot()/"cache-provider",fs::MountFlags::kWritable,{}}));
+  REQUIRE(mounts.Link("\\Device\\Harddisk0\\Partition1\\Cache","\\Device\\MetroHddCache"));
+  REQUIRE(mounts.Stat("\\Device\\Harddisk0\\Partition1\\Cache"));
+  REQUIRE(mounts.Stat("game:\\Cache"));
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 h=c.Alloc(4), iosb=c.Alloc(8), data=c.Alloc(4);
+    c.Store32(data,0x11223344);
+    REQUIRE(c.Kernel("NtCreateFile",
+        {h,kReadWriteAccess,c.AllocAttributes("\\Device\\Harddisk0\\Partition1\\Cache\\entry.bin"),
+         iosb,0,0,3,3,0x20})==0);
+    REQUIRE(c.Kernel("NtWriteFile",{c.Load32(h),0,0,0,iosb,data,4,0})==0);
+    REQUIRE(c.Kernel("NtClose",{c.Load32(h)})==0);
+    REQUIRE(c.Kernel("NtCreateFile",
+        {h,0x80100000,c.AllocAttributes("game:\\Cache\\entry.bin"),iosb,0,0,3,1,0x20})==0);
+    REQUIRE(c.Kernel("NtReadFile",{c.Load32(h),0,0,0,iosb,data,4,0})==0);
+    CHECK(c.Load32(data)==0x11223344);
+    REQUIRE(c.Kernel("NtClose",{c.Load32(h)})==0);
+  });
+  CHECK(std::filesystem::file_size(fixture.GetRoot()/"cache-provider"/"entry.bin")==4);
+  CHECK_FALSE(std::filesystem::exists(fixture.GetRoot()/"Cache"/"entry.bin"));
+  CHECK(std::filesystem::file_size(fixture.GetRoot()/"immutable.bin")==8);
+}
+
+REX_TEST_CASE("metro_io_runtime: resource file metadata is populated and bounded",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root,"metadata.bin",64);
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 h=c.Alloc(4),iosb=c.Alloc(8),out=c.Alloc(64);
+    REQUIRE(c.Kernel("NtCreateFile",{h,kReadWriteAccess,c.AllocAttributes("scratch:\\metadata.bin"),
+         iosb,0,0,3,1,0x20})==0);
+    const u32 handle=c.Load32(h);
+    for(u32 off=0;off<64;off+=4)c.Store32(out+off,0xDEADBEEF);
+    REQUIRE(c.Kernel("NtQueryInformationFile",{handle,iosb,out,64,4})==0);
+    CHECK(c.Load32(iosb+4)==40);
+    CHECK(c.Load32(out+40)==0xDEADBEEF);
+    REQUIRE(c.Kernel("NtQueryInformationFile",{handle,iosb,out,64,19})==0);
+    CHECK(c.Load32(iosb+4)==8);
+    CHECK(c.Load32(out+4)>=64);
+    CHECK(c.Load32(out+40)==0xDEADBEEF);
+    CHECK(c.Kernel("NtQueryInformationFile",{handle,iosb,0xfffffffc,40,4})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtQueryInformationFile",{handle,0xfffffffc,out,40,4})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtQueryInformationFile",{handle,out+4,out,40,4})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtQueryInformationFile",{handle,iosb,out,7,19})==X_STATUS_INFO_LENGTH_MISMATCH);
+    CHECK(c.Kernel("NtClose",{handle})==0);
+  });
+}
+REX_TEST_CASE("metro_io_runtime: scatter explicit zero and short read preserve exact cursor",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root/"scratch");
+    std::ofstream out(root/"scratch"/"scatter.bin",std::ios::binary);
+    for(unsigned i=0;i<4096;++i)out.put(char(0x11));
+    for(unsigned i=0;i<16;++i)out.put(char(0x22));
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 h=c.Alloc(4),iosb=c.Alloc(8),a=c.Alloc(4096),b=c.Alloc(4096),list=c.Alloc(8);
+    REQUIRE(c.Kernel("NtCreateFile",{h,kReadWriteAccess,c.AllocAttributes("scratch:\\scatter.bin"),
+         iosb,0,0,3,1,0x20})==0);
+    const u32 handle=c.Load32(h);
+    REQUIRE(c.Kernel("NtReadFile",{handle,0,0,0,iosb,a,4,c.AllocQuad(8)})==0);
+    c.Store32(list,a);c.Store32(list+4,b);c.Store32(b+16,0xCAFEBABE);
+    REQUIRE(c.Kernel("NtReadFileScatter",{handle,0,0,0,iosb,list,8192,c.AllocQuad(0)})==0);
+    CHECK(c.Load32(iosb+4)==4112);
+    CHECK(c.Load32(a)==0x11111111);
+    CHECK(c.Load32(a+4092)==0x11111111);
+    CHECK(c.Load32(b)==0x22222222);
+    CHECK(c.Load32(b+12)==0x22222222);
+    CHECK(c.Load32(b+16)==0xCAFEBABE);
+    const u32 pos=c.Alloc(8);
+    REQUIRE(c.Kernel("NtQueryInformationFile",{handle,iosb,pos,8,14})==0);
+    CHECK(c.Load32(pos+4)==4112);
+    CHECK(c.Kernel("NtReadFileScatter",{handle,0,0,0,iosb,0xfffffffc,8192,c.AllocQuad(0)})==X_STATUS_ACCESS_VIOLATION);
+    REQUIRE(c.Kernel("NtQueryInformationFile",{handle,iosb,pos,8,14})==0);
+    CHECK(c.Load32(pos+4)==4112);
+    CHECK(c.Kernel("NtClose",{handle})==0);
+  });
+}
+
+#include <rex/kernel/object/file_object.h>
+#include <rex/kernel/object/object_table.h>
+REX_TEST_CASE("metro_io_runtime: original six-argument file open keeps r7 share separate from r8 flags",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root,"font.xtt",64);
+    std::filesystem::create_directories(root/"scratch"/"folder");
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    auto& table=c.GetRuntime().GetObjectTable();
+    const u32 h=c.Alloc(4),iosb=c.Alloc(8),data=c.Alloc(4);
+    // Exact r4/r7/r8 values from original 922186D0.
+    for(u32 share:{0u,1u,3u}) {
+      REQUIRE(c.Kernel("NtOpenFile",{h,0x80100000,c.AllocAttributes("scratch:\\font.xtt"),
+                                    iosb,share,0x60})==0);
+      const u32 handle=c.Load32(h);
+      auto file=table.Get<FileObject>(handle);
+      REQUIRE(file);
+      CHECK(file->is_synchronous);
+      REQUIRE(c.Kernel("NtReadFile",{handle,0,0,0,iosb,data,4,0})==0);
+      CHECK(c.Load32(iosb+4)==4);
+      REQUIRE(c.Kernel("NtClose",{handle})==0);
+    }
+    // The last argument alone controls synchronous versus asynchronous.
+    REQUIRE(c.Kernel("NtOpenFile",{h,0x80100000,c.AllocAttributes("scratch:\\font.xtt"),iosb,1,0x40})==0);
+    {
+      auto file=table.Get<FileObject>(c.Load32(h));
+      REQUIRE(file);
+      CHECK_FALSE(file->is_synchronous);
+    }
+    REQUIRE(c.Kernel("NtClose",{c.Load32(h)})==0);
+    CHECK(c.Kernel("NtOpenFile",{h,0x80100000,c.AllocAttributes("scratch:\\folder"),iosb,1,0x60})!=0);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: directory overflow retries and reports exact bytes",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::filesystem::create_directories(root/"scratch"/"profiles");
+    std::ofstream(root/"scratch"/"profiles"/"profile-fixture.bin") << "synthetic";
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 h=c.Alloc(4),iosb=c.Alloc(8),out=c.Alloc(128);
+    REQUIRE(c.Kernel("NtOpenFile",{h,0x80100000,c.AllocAttributes("scratch:\\profiles"),iosb,1,1})==0);
+    const u32 handle=c.Load32(h);
+    const auto query=[&](u32 output,u32 length,u32 name,u32 restart) {
+      return c.Kernel("NtQueryDirectoryFile",{handle,0,0,0,iosb,output,length,name,restart});
+    };
+    c.Store32(out,0xCAFEBABE);c.Store32(iosb,0x12345678);
+    CHECK(query(0xfffffffc,128,0,0)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(query(out,128,0xfffffffc,0)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(query(iosb,72,0,0)==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(iosb)==0x12345678);
+    CHECK(query(out,72,0,0)==X_STATUS_BUFFER_OVERFLOW);
+    CHECK(c.Load32(out)==0xCAFEBABE);
+    REQUIRE(query(out,128,0,0)==0);
+    CHECK(c.Load32(out+60)==19);
+    CHECK(c.Load32(iosb+4)==83);
+    CHECK(query(out,128,0,0)==X_STATUS_NO_MORE_FILES);
+    REQUIRE(query(out,128,0,1)==0);
+    CHECK(c.Load32(iosb+4)==83);
+    CHECK(c.Kernel("NtClose",{handle})==0);
+  });
+}
+REX_TEST_CASE("metro_io_runtime: full attributes and volume query check guest spans",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root,"volume.bin",32); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 attrs=c.AllocAttributes("scratch:\\volume.bin"),h=c.Alloc(4),iosb=c.Alloc(8),out=c.Alloc(128);
+    CHECK(c.Kernel("NtQueryFullAttributesFile",{0,out})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtQueryFullAttributesFile",{attrs,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtQueryFullAttributesFile",{0xfffffffc,out})==X_STATUS_ACCESS_VIOLATION);
+    REQUIRE(c.Kernel("NtQueryFullAttributesFile",{attrs,out})==0);
+    REQUIRE(c.Kernel("NtOpenFile",{h,0x80100000,attrs,iosb,1,0x60})==0);
+    const u32 handle=c.Load32(h);
+    for(u32 offset=0;offset<128;offset+=4)c.Store32(out+offset,0xCAFEBABE);
+    REQUIRE(c.Kernel("NtQueryVolumeInformationFile",{handle,iosb,out,128,XFileFsSizeInformation})==0);
+    CHECK(c.Load32(iosb+4)==24);
+    CHECK(c.Load32(out+24)==0xCAFEBABE);
+    CHECK(c.Kernel("NtQueryVolumeInformationFile",{handle,iosb,0xfffffffc,24,XFileFsSizeInformation})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtQueryVolumeInformationFile",{handle,out+4,out,24,XFileFsSizeInformation})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtClose",{handle})==0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: original STFS 88-byte ABI never fabricates successful device creation",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 request=c.Alloc(88);
+    for (u32 off=0;off<88;off+=4) c.Store32(request+off,0xA5A50000u+off);
+    CHECK(c.Kernel("StfsCreateDevice",{0,88})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("StfsCreateDevice",{request,87})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("StfsCreateDevice",{request,89})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("StfsCreateDevice",{0xFFFFFFFCu,88})==X_STATUS_ACCESS_VIOLATION);
+    for (u32 selector : {0u, 4u, 5u, 255u}) {
+      const u32 original_word=(selector<<24)|0x00a50050u;
+      c.Store32(request+80,original_word);
+      CHECK(c.Kernel("StfsCreateDevice",{request,88})==
+            (selector<5 ? X_STATUS_INVALID_PARAMETER : X_STATUS_NOT_SUPPORTED));
+      CHECK(c.Load32(request+80)==original_word);
+      for (u32 off=0;off<88;off+=4)
+        if (off!=80) CHECK(c.Load32(request+off)==0xA5A50000u+off);
+    }
+    c.Store32(request+80,0xA5A50050u);
+    for (u32 command=0;command<=5;++command) {
+      CHECK(c.Kernel("StfsControlDevice",{0,command})==X_STATUS_INVALID_PARAMETER);
+      CHECK(c.Kernel("StfsControlDevice",{request,command})==X_STATUS_NOT_SUPPORTED);
+    }
+    CHECK(c.Kernel("StfsControlDevice",{request,6})==X_STATUS_INVALID_PARAMETER);
+    for (u32 off=0;off<88;off+=4) CHECK(c.Load32(request+off)==0xA5A50000u+off);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: XeCryptRandom uses system entropy and preserves exact guest extent",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 buffer=c.Alloc(72);
+    c.Store32(buffer,0x13579BDF);
+    c.Store32(buffer+68,0x2468ACE0);
+    std::array<u32,16> first{},second{};
+    for (u32 offset=4;offset<68;offset+=4) c.Store32(buffer+offset,0xFDFDFDFD);
+    c.Kernel("XeCryptRandom",{buffer+4,64});
+    for (u32 i=0;i<16;++i) first[i]=c.Load32(buffer+4+i*4);
+    c.Kernel("XeCryptRandom",{buffer+4,64});
+    for (u32 i=0;i<16;++i) second[i]=c.Load32(buffer+4+i*4);
+    const bool independent=first!=second;
+    bool varied=false;
+    for (auto word:first) if (word!=first.front()) varied=true;
+    // Only assert boolean properties; do not print entropy bytes.
+    CHECK(independent);
+    CHECK(varied);
+    CHECK(c.Load32(buffer)==0x13579BDF);
+    CHECK(c.Load32(buffer+68)==0x2468ACE0);
+    c.Kernel("XeCryptRandom",{buffer+4,0});
+    c.Kernel("XeCryptRandom",{0,0});
+    bool unchanged=true;
+    for (u32 i=0;i<16;++i) if (c.Load32(buffer+4+i*4)!=second[i]) unchanged=false;
+    CHECK(unchanged);
+    // Also exercise a request larger than one OS-call chunk.
+    constexpr u32 size=256*1024+16;
+    const u32 large=c.Alloc(size+8);
+    c.Store32(large,0x12345678);c.Store32(large+size+4,0x87654321);
+    c.Kernel("XeCryptRandom",{large+4,size});
+    CHECK(c.Load32(large)==0x12345678);
+    CHECK(c.Load32(large+size+4)==0x87654321);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: profile persistence metadata rejects malformed requests",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root,"persist.bin",32); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 h=c.Alloc(4), iosb=c.Alloc(8), info=c.Alloc(40);
+    REQUIRE(c.Kernel("NtOpenFile",{h,kReadWriteAccess,c.AllocAttributes("scratch:\\persist.bin"),iosb,1,0x20})==0);
+    const u32 handle=c.Load32(h);
+    auto set=[&](u32 address,u32 len,u32 cls,u32 status) {
+      return c.Kernel("NtSetInformationFile",{handle,status,address,len,cls});
+    };
+    c.Store32(iosb,0x12345678);c.Store32(iosb+4,0xCAFEBABE);
+    CHECK(set(0xfffffffc,8,XFileEndOfFileInformation,iosb)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(set(info,8,XFileEndOfFileInformation,0xfffffffc)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(set(info,8,XFilePositionInformation,info)==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(iosb)==0x12345678);
+    CHECK(c.Load32(iosb+4)==0xCAFEBABE);
+    c.Store32(info,0xffffffff);c.Store32(info+4,0xffffffff);
+    for(u32 cls:{XFilePositionInformation,XFileEndOfFileInformation,XFileAllocationInformation})
+      CHECK(set(info,8,cls,iosb)==X_STATUS_INVALID_PARAMETER);
+    c.Store32(info,0);c.Store32(info+4,16);
+    REQUIRE(set(info,8,XFileEndOfFileInformation,iosb)==0);
+    REQUIRE(c.Kernel("NtQueryInformationFile",{handle,iosb,info,8,XFileAllocationInformation})==0);
+    // Counted rename string points outside guest memory; no host dereference.
+    c.Store32(info,0);c.Store32(info+4,0);c.Store32(info+8,0x00040004);c.Store32(info+12,0xfffffffc);
+    CHECK(set(info,16,XFileRenameInformation,iosb)==X_STATUS_ACCESS_VIOLATION);
+    c.Store32(info,0);
+    CHECK(set(info,4,XFileIoPriorityInformation,iosb)==X_STATUS_NOT_SUPPORTED);
+    REQUIRE(c.Kernel("NtClose",{handle})==0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: offline device endpoint opens without authenticating or exposing disk data",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  namespace fs=rex::filesystem;
+  auto& mounts=fixture.GetRuntime().GetFileSystem();
+  REQUIRE(mounts.Mount({"\\Device\\DeviceAuth",fs::ProviderType::kOfflineEndpoint,{},fs::MountFlags::kNone,{}}));
+  CHECK_FALSE(mounts.Mount({"\\Device\\InvalidEndpoint",fs::ProviderType::kOfflineEndpoint,{},fs::MountFlags::kWritable,{}}));
+  CHECK_FALSE(mounts.Open("\\Device\\DeviceAuth\\child",{}));
+  CHECK_FALSE(mounts.Open("\\Device\\DeviceAuth",{.disposition=fs::Disposition::kOverwrite}));
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 h=c.Alloc(4),iosb=c.Alloc(8),out=c.Alloc(64);
+    REQUIRE(c.Kernel("NtOpenFile",{h,3,c.AllocAttributes("\\Device\\DeviceAuth"),iosb,0,0})==0);
+    const u32 handle=c.Load32(h);
+    auto file=c.GetRuntime().GetObjectTable().Get<FileObject>(handle);
+    REQUIRE(file);
+    CHECK(rex::HasFlags(file->file->GetInfo().attributes,rex::filesystem::FileAttributes::kDevice));
+    std::array<u8,8> bytes{};
+    CHECK_FALSE(file->file->Read(bytes,0));
+    CHECK_FALSE(file->file->Write(bytes,0));
+    CHECK_FALSE(file->file->SetLength(0));
+    CHECK_FALSE(file->file->Flush());
+    const u32 event=NewEvent(c);
+    c.Store32(out,0xCAFEBABE);c.Store32(iosb,0x12345678);c.Store32(iosb+4,0x87654321);
+    for(u32 code:{0u,0x70000u,0x74004u,0xffffffffu}) {
+      CHECK(c.Kernel("NtDeviceIoControlFile",{handle,event,0,0,iosb,code,0,0,out,64})==X_STATUS_NOT_SUPPORTED);
+      CHECK(c.Load32(out)==0xCAFEBABE);
+      CHECK(c.Load32(iosb)==0x12345678);
+      CHECK(c.Load32(iosb+4)==0x87654321);
+    }
+    CHECK(c.Kernel("NtWaitForSingleObjectEx",{event,1,0,c.AllocQuad(0)})==X_STATUS_TIMEOUT);
+    CHECK(c.Kernel("NtQueryVolumeInformationFile",{handle,iosb,out,64,XFileFsSizeInformation})==X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Load32(out)==0xCAFEBABE);
+    const u32 request_iosb=c.Alloc(8);
+    c.Store32(request_iosb,0x12345678);
+    c.Store32(request_iosb+4,0x87654321);
+    auto wait_for_device=[&](u32 file_handle,u32 output,u32 size) {
+      return c.Kernel("NtDeviceIoControlFile",{file_handle,0,0x816E7410,0x4000,
+          request_iosb,0x00474000,0,0,output,size});
+    };
+    CHECK(wait_for_device(handle,out,3)==X_STATUS_BUFFER_TOO_SMALL);
+    CHECK(wait_for_device(handle,0,4)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(wait_for_device(handle,request_iosb+4,4)==X_STATUS_INVALID_PARAMETER);
+    REQUIRE(wait_for_device(handle,out,4)==X_STATUS_PENDING);
+    CHECK(wait_for_device(handle,out,4)==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(out)==0xCAFEBABE);
+    CHECK(c.Load32(request_iosb)==0x12345678);
+    CHECK(c.Load32(request_iosb+4)==0x87654321);
+    CHECK(c.Kernel("NtClose",{event})==0);
+    file={};
+    CHECK(c.Kernel("NtClose",{handle})==0);
+    CHECK(wait_for_device(handle,out,4)==X_STATUS_INVALID_HANDLE);
+    REQUIRE(c.Kernel("NtOpenFile",{h,3,c.AllocAttributes("\\Device\\DeviceAuth"),iosb,0,0})==0);
+    const u32 reopened=c.Load32(h);
+    CHECK(wait_for_device(reopened,out,4)==X_STATUS_PENDING);
+    CHECK(c.Kernel("NtClose",{reopened})==0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: original counted ANSI path append preserves all bytes and capacity",
+              "[kernel][rtl][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 dst=c.Alloc(8),src=c.Alloc(8),buffer=c.Alloc(24),input=c.Alloc(8);
+    auto desc=[&](u32 address,u32 length,u32 capacity,u32 pointer) {
+      c.Store32(address,(length<<16)|capacity);c.Store32(address+4,pointer);
+    };
+    auto append=[&] {return c.Kernel("RtlAppendStringToString",{dst,src});};
+    c.Store32(buffer,0x41424344);
+    c.Store32(buffer+4,0xDEADBEEF);
+    c.Store32(buffer+8,0xCAFEF00D);
+    c.Store32(input,0x45004647); // embedded NUL is part of a counted string.
+    desc(dst,4,8,buffer);desc(src,4,4,input);
+    REQUIRE(append()==X_STATUS_SUCCESS);
+    CHECK(c.Load32(dst)==0x00080008);
+    CHECK(c.Load32(dst+4)==buffer);
+    CHECK(c.Load32(buffer)==0x41424344);
+    CHECK(c.Load32(buffer+4)==0x45004647);
+    CHECK(c.Load32(buffer+8)==0xCAFEF00D);
+    // Exact fit is valid; another byte must not truncate or change anything.
+    desc(src,1,1,input);
+    CHECK(append()==X_STATUS_BUFFER_TOO_SMALL);
+    CHECK(c.Load32(dst)==0x00080008);
+    CHECK(c.Load32(buffer+4)==0x45004647);
+    CHECK(c.Load32(buffer+8)==0xCAFEF00D);
+    // Self-buffer append and overlapping ranges use the actual counted bytes.
+    desc(dst,4,12,buffer);desc(src,4,4,buffer+2);
+    REQUIRE(append()==X_STATUS_SUCCESS);
+    CHECK(c.Load32(buffer+4)==0x43444500);
+    CHECK(c.Load32(buffer+8)==0xCAFEF00D);
+    // Empty source is a no-op, even with no buffer.
+    desc(src,0,0,0);
+    REQUIRE(append()==X_STATUS_SUCCESS);
+    CHECK(c.Load32(dst)==0x0008000C);
+    desc(src,3,2,input);
+    CHECK(append()==X_STATUS_INVALID_PARAMETER);
+    desc(src,2,2,0xFFFFFFFF);
+    CHECK(append()==X_STATUS_ACCESS_VIOLATION);
+    desc(dst,0,4,0xFFFFFFFF);desc(src,2,2,input);
+    CHECK(append()==X_STATUS_ACCESS_VIOLATION);
+    desc(dst,0,8,dst+2);
+    CHECK(append()==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(dst)==0x00000008);
+    CHECK(c.Load32(dst+4)==dst+2);
+    CHECK(c.Kernel("RtlAppendStringToString",{0,src})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("RtlAppendStringToString",{dst,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: utility device allocation matches original caller extent",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 result = c.Alloc(8);
+    c.Store32(result, 0x12345678);
+    c.Store32(result+4, 0xabcdef01);
+    CHECK(c.Kernel("IoCreateDevice", {0,24,0,36,0,0xfffffffc}) ==
+          rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("IoCreateDevice", {0,0xffffffff,0,36,0,result}) ==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(result) == 0x12345678);
+    REQUIRE(c.Kernel("IoCreateDevice", {0,24,0,36,0,result}) == 0);
+    const u32 device=c.Load32(result);
+    REQUIRE(device != 0);
+    const u32 extension=c.Load32(device+24);
+    REQUIRE(extension != 0);
+    CHECK(c.Load32(device+36) == 0);
+    CHECK(c.Load32(extension+20) == 0);
+    c.Store32(device+32,512);
+    c.Store32(device+36,3);
+    c.Store32(extension+20,0xfeedface);
+    CHECK(c.Load32(device+36) == 3);
+    CHECK(c.Load32(extension+20) == 0xfeedface);
+    CHECK(c.Load32(result+4) == 0xabcdef01);
+    // A forged guest extension pointer must not redirect deletion.
+    c.Store32(device+24,result);
+    (void)c.Kernel("IoDeleteDevice",{device});
+    (void)c.Kernel("IoDeleteDevice",{device});
+    (void)c.Kernel("IoDeleteDevice",{result});
+    CHECK(c.Load32(result+4) == 0xabcdef01);
+    REQUIRE(c.Kernel("IoCreateDevice", {0,0x2000,0,36,0,result}) == 0);
+    const u32 next=c.Load32(result);
+    REQUIRE(next != 0);
+    const u32 larger=c.Load32(next+24);
+    REQUIRE(larger != 0);
+    CHECK(c.Load32(next+36) == 0);
+    CHECK(c.Load32(larger+0x1ffc) == 0);
+    (void)c.Kernel("IoDeleteDevice",{next});
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: mount alias queries validate counted destinations",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 out=c.Alloc(4),attrs=c.AllocAttributes("scratch:");
+    c.Store32(out,0x12345678);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject",{0xfffffffc,attrs})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtOpenSymbolicLinkObject",{out,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Load32(out)==0x12345678);
+    REQUIRE(c.Kernel("NtOpenSymbolicLinkObject",{out,attrs})==0);
+    const u32 handle=c.Load32(out);
+    const u32 desc=c.Alloc(8),buffer=c.Alloc(64);
+    auto query=[&] {return c.Kernel("NtQuerySymbolicLinkObject",{handle,desc});};
+    c.Store32(desc,0x00040040);
+    c.Store32(desc+4,0xfffffffc);
+    CHECK(query()==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Load32(desc)==0x00040040);
+    c.Store32(desc+4,desc);
+    CHECK(query()==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(desc)==0x00040040);
+    CHECK(c.Load32(desc+4)==desc);
+    CHECK(c.Kernel("NtQuerySymbolicLinkObject",{handle,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    c.Store32(desc+4,buffer);
+    c.Store32(buffer+4,0xabcdef01);
+    c.Store32(desc,4); // four-byte capacity, preserve legacy counted truncation.
+    REQUIRE(query()==0);
+    CHECK(c.Load32(desc)==0x00040004);
+    CHECK(c.Load32(buffer)==0x5c446576); // "\\Dev"
+    CHECK(c.Load32(buffer+4)==0xabcdef01);
+    c.Store32(desc,64);
+    REQUIRE(query()==0);
+    CHECK(c.Load32(desc)==0x000f0040); // "\\Device\\Scratch" is 15 bytes.
+    REQUIRE(c.Kernel("NtClose",{handle})==0);
+
+    auto translate=[&](u32 name,u32 target) {
+      return c.Kernel("ObTranslateSymbolicLink",{name,target});
+    };
+    c.Store32(desc,64);
+    REQUIRE(translate(attrs,desc)==X_STATUS_SUCCESS);
+    CHECK(c.Load32(desc)==0x000f0040);
+    CHECK(c.Load32(buffer)==0x5c446576);
+
+    // Original XAM translates the whole package path, then creates that file.
+    c.Store32(desc,64);
+    const u32 package=c.AllocAttributes("scratch:\\profile.bin");
+    REQUIRE(translate(package,desc)==X_STATUS_SUCCESS);
+    CHECK(c.Load32(desc)==0x001b0040);
+    const u32 translated=c.AllocAttributes("unused:");
+    c.Store32(translated+4,desc);
+    const u32 status=c.Alloc(8);
+    REQUIRE(c.Kernel("NtCreateFile",{out,kReadWriteAccess,translated,
+                                     status,0,0x80,1,2,0x60})==X_STATUS_SUCCESS);
+    REQUIRE(c.Kernel("NtClose",{c.Load32(out)})==X_STATUS_SUCCESS);
+    REQUIRE(c.Kernel("NtOpenFile",{out,kReadWriteAccess,package,status,1,0x60})==
+            X_STATUS_SUCCESS);
+    REQUIRE(c.Kernel("NtClose",{c.Load32(out)})==X_STATUS_SUCCESS);
+
+    c.Store32(desc,0x000f0040);
+    const u32 missing=c.AllocAttributes("missing:");
+    CHECK(translate(missing,desc)==X_STATUS_OBJECT_NAME_NOT_FOUND);
+    CHECK(c.Load32(desc)==0x000f0040);
+    CHECK(translate(0xfffffffc,desc)==X_STATUS_ACCESS_VIOLATION);
+    CHECK(translate(attrs,0xfffffffc)==X_STATUS_ACCESS_VIOLATION);
+    c.Store32(desc+4,desc);
+    CHECK(translate(attrs,desc)==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(desc+4)==desc);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: flush validates completion destination before touching the file",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    WriteScratch(root,"flush.bin",16);
+  });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 out=c.Alloc(4),iosb=c.Alloc(8);
+    REQUIRE(c.Kernel("NtCreateFile",{out,kReadWriteAccess,c.AllocAttributes("scratch:\\flush.bin"),
+                                    iosb,0,0,3,1,0x20})==0);
+    const u32 handle=c.Load32(out);
+    CHECK(c.Kernel("NtFlushBuffersFile",{handle,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    c.Store32(iosb,0x12345678);
+    c.Store32(iosb+4,0x87654321);
+    REQUIRE(c.Kernel("NtFlushBuffersFile",{handle,iosb})==0);
+    CHECK(c.Load32(iosb)==0);
+    CHECK(c.Load32(iosb+4)==0);
+    REQUIRE(c.Kernel("NtFlushBuffersFile",{handle,0})==0);
+    REQUIRE(c.Kernel("NtClose",{handle})==0);
+  });
+}
+
+#include <chrono>
+REX_TEST_CASE("metro_io_runtime: completion output faults preserve pending records and full timeout",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 out=c.Alloc(8), key=c.Alloc(8), context=c.Alloc(8), status=c.Alloc(12);
+    c.Store32(out,0x12345678); c.Store32(out+4,0x89abcdef);
+    CHECK(c.Kernel("NtCreateIoCompletion",{0,0x1F0003,0,1})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("NtCreateIoCompletion",{0xfffffffc,0x1F0003,0,1})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Load32(out)==0x12345678);
+    REQUIRE(c.Kernel("NtCreateIoCompletion",{out,0x1F0003,0,1})==0);
+    CHECK(c.Load32(out+4)==0x89abcdef);
+    const u32 port=c.Load32(out);
+    c.Store32(key,0x11111111); c.Store32(key+4,0x22222222);
+    c.Store32(context,0x33333333); c.Store32(context+4,0x44444444);
+    c.Store32(status,0x55555555); c.Store32(status+4,0x66666666);
+    c.Store32(status+8,0x77777777);
+    const u32 poll=c.AllocQuad(0);
+    REQUIRE(c.Kernel("NtSetIoCompletion",{port,11,22,0,33})==0);
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,0xfffffffc,context,status,poll})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,0xfffffffc,status,poll})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,context,0xfffffffc,poll})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Load32(key)==0x11111111);
+    CHECK(c.Load32(context)==0x33333333);
+    CHECK(c.Load32(status)==0x55555555);
+    REQUIRE(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,poll})==0);
+    CHECK(c.Load32(key)==11);
+    CHECK(c.Load32(context)==22);
+    CHECK(c.Load32(status)==0);
+    CHECK(c.Load32(status+4)==33);
+    CHECK(c.Load32(key+4)==0x22222222);
+    CHECK(c.Load32(context+4)==0x44444444);
+    CHECK(c.Load32(status+8)==0x77777777);
+    const u32 relative=c.AllocQuad(static_cast<u64>(-400000ll)); // 40 ms
+    const auto before=std::chrono::steady_clock::now();
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,relative})==X_STATUS_TIMEOUT);
+    CHECK(std::chrono::steady_clock::now()-before>=std::chrono::milliseconds(20));
+    CHECK(c.Load32(key)==11);
+    CHECK(c.Load32(status+4)==33);
+    REQUIRE(c.Kernel("NtClose",{port})==0);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: completion queue capacity preserves FIFO and recovers",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    constexpr u32 capacity=1024;
+    const u32 out=c.Alloc(4), key=c.Alloc(4), context=c.Alloc(4), status=c.Alloc(8);
+    const u32 poll=c.AllocQuad(0);
+    REQUIRE(c.Kernel("NtCreateIoCompletion",{out,0x1F0003,0,1})==0);
+    const u32 port=c.Load32(out);
+    for (u32 i=0;i<capacity;++i)
+      REQUIRE(c.Kernel("NtSetIoCompletion",{port,i,i+1,0,i+2})==0);
+    CHECK(c.Kernel("NtSetIoCompletion",{port,0xdeadbeef,0,0,0})==X_STATUS_INSUFFICIENT_RESOURCES);
+    for (u32 i=0;i<capacity;++i) {
+      REQUIRE(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,poll})==0);
+      CHECK(c.Load32(key)==i);
+      CHECK(c.Load32(context)==i+1);
+      CHECK(c.Load32(status+4)==i+2);
+    }
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,poll})==X_STATUS_TIMEOUT);
+    REQUIRE(c.Kernel("NtSetIoCompletion",{port,0xabcdef01,0,0,9})==0);
+    REQUIRE(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,poll})==0);
+    CHECK(c.Load32(key)==0xabcdef01);
+    CHECK(c.Load32(status+4)==9);
+    CHECK(c.Kernel("NtRemoveIoCompletion",{port,key,context,status,poll})==X_STATUS_TIMEOUT);
+    REQUIRE(c.Kernel("NtClose",{port})==0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: retail RTL compares matching prefix bytes and ignores partial word",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 pattern=0x12345678;
+    const u32 buffer=c.Alloc(64);
+    REQUIRE(buffer%4==0);
+    for (u32 mismatch=0;mismatch<=16;++mismatch) {
+      for (u32 i=0;i<16;++i)
+        c.Store32(buffer+4*i,i==mismatch?pattern^1:pattern);
+      for (u32 length=0;length<=67;++length) {
+        const u32 prefix=4*(mismatch<length/4?mismatch:length/4);
+        CHECK(c.Kernel("RtlCompareMemoryUlong",{buffer,length,pattern})==prefix);
+      }
+    }
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: retail RTL byte comparison stops at first mismatch",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 left=c.Alloc(64), right=c.Alloc(64);
+    for (u32 mismatch=0;mismatch<=16;++mismatch) {
+      for (u32 i=0;i<16;++i) {
+        c.Store32(left+4*i,0x12345678);
+        u32 value=0x12345678;
+        if (mismatch/4==i)
+          value^=0x80u<<(24-8*(mismatch%4));
+        c.Store32(right+4*i,value);
+      }
+      for (u32 length=0;length<=32;++length) {
+        const u32 expected=mismatch<length?mismatch:length;
+        CHECK(c.Kernel("RtlCompareMemory",{left,right,length})==expected);
+      }
+    }
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: retail counted RTL comparison and Unicode copy",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 left=c.Alloc(32), right=c.Alloc(32);
+    c.Store32(left,0x41424344); c.Store32(left+4,0x45464748); c.Store32(left+8,0);
+    c.Store32(right,0x61626364); c.Store32(right+4,0x65666768); c.Store32(right+8,0);
+    for (u32 fold=0;fold<=1;++fold)
+      for (u32 n1=0;n1<=8;++n1)
+        for (u32 n2=0;n2<=8;++n2) {
+          const u32 expected=(!fold&&n1&&n2)?static_cast<u32>(-32):n1-n2;
+          CHECK(static_cast<u32>(c.Kernel("RtlCompareStringN",{left,n1,right,n2,fold}))==expected);
+        }
+    const u32 src=c.Alloc(64),dst=c.Alloc(64),desc=c.Alloc(16);
+    for (u32 i=0;i<8;++i) c.Store32(src+4*i,((65+2*i)<<16)|(66+2*i));
+    for (u32 length=0;length<=16;length+=2)
+      for (u32 capacity=0;capacity<=20;capacity+=2) {
+        for (u32 i=0;i<16;++i)c.Store32(dst+4*i,0x5a5a5a5a);
+        c.Store32(desc,capacity*2);c.Store32(desc+4,dst);
+        c.Store32(desc+8,(length*2<<16)|((length+1)*2));c.Store32(desc+12,src);
+        c.Kernel("RtlCopyUnicodeString",{desc,desc+8});
+        const u32 count=std::min(length,capacity);
+        CHECK(c.Load32(desc)==((count*2<<16)|capacity*2));
+        CHECK(c.Load32(desc+4)==dst);
+        for(u32 i=0;i<16;++i) {
+          const auto unit=[&](u32 j)->u32 {return j<count?65+j:(j==count&&capacity>count)?0:0x5a5a;};
+          CHECK(c.Load32(dst+4*i)==((unit(2*i)<<16)|unit(2*i+1)));
+        }
+      }
+    c.Store32(desc,(4u<<16)|8u);c.Store32(dst,0x5a5a5a5a);
+    c.Kernel("RtlCopyUnicodeString",{desc,0});
+    CHECK(c.Load32(desc)==8);CHECK(c.Load32(dst)==0x5a5a5a5a);
+  });
+}
+
+REX_TEST_CASE("metro_io_runtime: retail CRC incremental seeds",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 input=c.Alloc(16);
+    c.Store32(input,0x31323334);c.Store32(input+4,0x35363738);c.Store32(input+8,0x39000000);
+    CHECK(c.Kernel("RtlComputeCrc32",{0,input,9})==0xcbf43926u);
+    const u32 seed=0x12345678;
+    CHECK(c.Kernel("RtlComputeCrc32",{seed,input,0})==seed);
+    const u32 prefix=c.Kernel("RtlComputeCrc32",{seed,input,4});
+    CHECK(c.Kernel("RtlComputeCrc32",{prefix,input+4,5})==c.Kernel("RtlComputeCrc32",{seed,input,9}));
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: genuine PIRS public verification and strict guest key contract",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 key=c.Alloc(0x118),length=c.Alloc(4);
+    for (u32 i=0;i<0x118;i+=4)c.Store32(key+i,0xA5A5A5A5u);
+    for (u32 size:{0u,271u,273u}) {
+      c.Store32(length,size);
+      CHECK(c.Kernel("XeKeysGetKey",{0x39,key,length})==X_STATUS_BUFFER_TOO_SMALL);
+      CHECK(c.Load32(length)==size);
+      CHECK(c.Load32(key)==0xA5A5A5A5u);
+    }
+    c.Store32(length,0x110);
+    CHECK(c.Kernel("XeKeysGetKey",{0xFFFF,key,length})==X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Kernel("XeKeysGetKey",{0x39,0,length})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("XeKeysGetKey",{0x39,key,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("XeKeysGetKey",{0x39,length,length})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Load32(key)==0xA5A5A5A5u);
+    REQUIRE(c.Kernel("XeKeysGetKey",{0x39,key,length})==0);
+    CHECK(c.Load32(length)==0x110);
+    CHECK(c.Load32(key)==32);
+    CHECK(c.Load32(key+4)==3);
+    CHECK(c.Load32(key+8)==0);
+    CHECK(c.Load32(key+12)==0);
+    CHECK(c.Load32(key+0x110)==0xA5A5A5A5u);
+    CHECK(c.Load32(key+0x114)==0xA5A5A5A5u);
+    constexpr u32 input_words[]={
+    0xB124DEFDu, 0x6D29C666u, 0xFAFC3A39u, 0x71F65F4Du, 0x49334F90u, 0xC32F0BCFu, 0xC310CECAu, 0xE458A707u,
+    0x84939E31u, 0x2DE62B5Cu, 0x9672D125u, 0xD9E67F0Fu, 0xD6434B27u, 0x2ED8EBE4u, 0x5AC944B0u, 0xFDFAD23Fu,
+    0xE4168C4Eu, 0xE3FEA1C9u, 0x0DCD306Cu, 0x696E34B6u, 0xA45ABB2Eu, 0x926831E9u, 0x4C4ABCF6u, 0xA6BCE9D5u,
+    0xFA79E731u, 0x1CCA5059u, 0xF29925F8u, 0x24E27376u, 0x043784CBu, 0xEE8F4995u, 0xA1CC3E9Du, 0x3D75C941u,
+    0xA79EE565u, 0x0AEE4255u, 0x19E9E0A8u, 0xE35A5473u, 0x208C4EC7u, 0xEFE8FBBFu, 0x2B2AA28Eu, 0x5BB2C4A8u,
+    0x4388D237u, 0x4848722Cu, 0x2898479Fu, 0x585C4D9Bu, 0x4B0B8A9Cu, 0xE0C91B7Au, 0xB802AEE6u, 0xEA62C334u,
+    0x274EF50Du, 0xA1AD5EBCu, 0x1849D341u, 0x6F0E8A64u, 0x36190C55u, 0x3EC0CB31u, 0x11CC6A18u, 0x05E605E1u,
+    0x30F60C1Au, 0x8615FCD8u, 0x1EF9C051u, 0xA4A1B911u, 0x1702C009u, 0xE4C2BAF9u, 0x00265C1Du, 0x0FF1B759u
+    };
+    constexpr u32 expected_words[]={
+    0x8F1E64A3u, 0xBD241BE6u, 0xB8C51C33u, 0xC2E6BEC7u, 0x0BC85B8Au, 0x19E0BF27u, 0x00055D91u, 0x3A583BCAu,
+    0xE6EFDD8Cu, 0x055576D4u, 0x0A883427u, 0x49B7431Eu, 0xC71C09DCu, 0x66A99A4Eu, 0x3D5C3A23u, 0x8E81FC3Fu,
+    0xD9DA117Fu, 0x0841E54Au, 0x5AC663C7u, 0xB620D497u, 0x8D4E51B6u, 0x16A93F07u, 0xAB6A2834u, 0xCC6FDE10u,
+    0x648D6DD9u, 0xA0BD4CB0u, 0xDD9D2F5Du, 0x33409354u, 0xBA85481Du, 0x66D6D0A4u, 0xCF1DE4B5u, 0xEDF032FCu,
+    0x9EBEDC19u, 0x5F1527C6u, 0x8F9490A5u, 0x8D06D352u, 0x614725A8u, 0xAB79B887u, 0xAB6AA1C3u, 0x6D1A11F6u,
+    0x5955312Du, 0x2B66DB89u, 0x9DCC0F64u, 0x39BE2352u, 0x9719828Cu, 0xF7919D0Bu, 0xC864793Au, 0xAA2E551Bu,
+    0xA23E8EB5u, 0xA0628762u, 0x7C24654Du, 0x73787C45u, 0x85DD4221u, 0x6BEBE680u, 0x538A7326u, 0x3F82B839u,
+    0xF5BD6FCFu, 0x3BFC0D8Eu, 0x1D4229EAu, 0x634ADA5Cu, 0x481E0BFBu, 0xA3EEAB01u, 0x0B056F1Du, 0xEA8EE98Eu
+    };
+    const u32 in=c.Alloc(256),out=c.Alloc(256),hash=c.Alloc(20),salt=c.Alloc(12);
+    for (u32 i=0;i<64;++i) {
+      c.Store32(in+i*4,input_words[i]);
+      c.Store32(out+i*4,0xA5A5A5A5u);
+    }
+    REQUIRE(c.Kernel("XeCryptBnQwNeRsaPubCrypt",{in,out,key})==1);
+    for (u32 i=0;i<64;++i)CHECK(c.Load32(out+i*4)==expected_words[i]);
+    // A present public key is not permission to accept an invalid signature.
+    for (u32 i=0;i<256;i+=4)c.Store32(in+i,0);
+    for (u32 i=0;i<20;i+=4)c.Store32(hash+i,0);
+    for (u32 i=0;i<12;i+=4)c.Store32(salt+i,0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{in,hash,salt,key})==0);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: original encoded public signature e=3",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 key=c.Alloc(272),sig=c.Alloc(256),hash=c.Alloc(20),salt=c.Alloc(12);
+    constexpr u32 key_words[]={
+    0x00000020u, 0x00000003u, 0x00000000u, 0x00000000u, 0x4E10104Bu, 0x9ECD6511u, 0x8C1BFF7Cu, 0xBC3CCB93u,
+    0x3477C02Fu, 0x76B44142u, 0x0BD46FC9u, 0x66B9FAD2u, 0xBA9449BEu, 0x88109B68u, 0x8EAA1026u, 0x79A95882u,
+    0x21270371u, 0xE1BB16A4u, 0x867A7183u, 0xE1D7AD11u, 0x44DBE93Fu, 0xC31D9F66u, 0xD56F909Bu, 0xC22888EEu,
+    0xCA5229FCu, 0xE5616C71u, 0x8F2EEFA1u, 0xDE959F0Du, 0x2CCE9BEAu, 0x4C54803Cu, 0x80E4DFD5u, 0x5CEDF4F6u,
+    0xC67D39C6u, 0x13F8CC48u, 0xC72A9E4Fu, 0xCEA8117Bu, 0xAFC16179u, 0x6A6CCA49u, 0xB0B3021Eu, 0x369BED66u,
+    0x6EEAA516u, 0x1C3CC02Du, 0xA2D503E3u, 0x5357DFB2u, 0xB39978C4u, 0xFB100CADu, 0xAAB5120Cu, 0x04899E62u,
+    0xD6306DDDu, 0x9E8E1463u, 0x1127E7B2u, 0xFC546E56u, 0x44986FF2u, 0x8C4FD900u, 0x1FB6289Fu, 0xA7F52C50u,
+    0xF93E0D23u, 0xBE97B452u, 0x470912D4u, 0x54A1A114u, 0x367BC0B3u, 0x59AF052Du, 0xC1B12636u, 0x8A83EEAAu,
+    0xFE35B35Du, 0x5FFCBF51u, 0xE13BA01Cu, 0x923DFA01u
+    };
+    constexpr u32 sig_words[]={
+    0x813F965Eu, 0xEE8E2F83u, 0x2B6ED39Du, 0x47C0C770u, 0x1DF3BC56u, 0x0DE9BCE2u, 0x518708C6u, 0x5F54BD36u,
+    0x7EA4A14Eu, 0xF2D05C9Au, 0x2A41FC7Du, 0x86C9EBE9u, 0x1FCE683Cu, 0x1BB02178u, 0x934211B5u, 0x4E4E88CDu,
+    0x94EC8CD3u, 0x5FA2AF2Cu, 0xB5A05501u, 0x9F919D4Fu, 0x44ABE7CAu, 0xC42E202Fu, 0x0651F78Du, 0xAC386A40u,
+    0x53118EEEu, 0xAD96B50Cu, 0xA37356DEu, 0x33FB1762u, 0x614AEB83u, 0xC11E98FEu, 0xE6EBCC5Fu, 0x65EA7037u,
+    0xEEC45C11u, 0x47BE6F61u, 0x148DDF5Au, 0xF69CEBC1u, 0xF7F1CDE6u, 0x3691BE48u, 0x714C6FBDu, 0x414EEDD9u,
+    0x767DD1D3u, 0xD7E45FFAu, 0x6AA75F10u, 0x8630B812u, 0x8BD8D6D4u, 0x1D6C546Au, 0xACF55513u, 0x9840C832u,
+    0x43FFB4A7u, 0xEEC762A9u, 0x264BDB8Bu, 0xA3A2F8F4u, 0xE2307F12u, 0x8BDB7CD4u, 0x0D14F504u, 0xAE7BECC1u,
+    0x8143F5B5u, 0x842EF71Eu, 0xB2B38EBAu, 0xADD8FE6Bu, 0x538D3774u, 0x12738071u, 0x709D0D58u, 0xFED8E454u
+    };
+    constexpr u32 hash_words[]={
+    0xF71A4AC5u, 0xCBAA6C4Au, 0x4B06C391u, 0x6559738Bu, 0xE48C644Du
+    };
+    constexpr u32 salt_words[]={
+    0x54455354u, 0x5F534947u, 0x30310000u
+    };
+    for (u32 i=0;i<68;++i)c.Store32(key+i*4,key_words[i]);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,sig_words[i]);
+    for (u32 i=0;i<5;++i)c.Store32(hash+i*4,hash_words[i]);
+    for (u32 i=0;i<3;++i)c.Store32(salt+i*4,salt_words[i]);
+    REQUIRE(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+    for (u32 i=0;i<64;++i)CHECK(c.Load32(sig+i*4)==sig_words[i]);
+    for (u32 i=0;i<68;++i)CHECK(c.Load32(key+i*4)==key_words[i]);
+    for (u32 i:{0u,7u,32u,63u}) {
+      c.Store32(sig+i*4,sig_words[i]^1u);
+      CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+      c.Store32(sig+i*4,sig_words[i]);
+    }
+    c.Store32(hash,hash_words[0]^1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(hash,hash_words[0]);
+    c.Store32(salt,salt_words[0]^1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(salt,salt_words[0]);
+    c.Store32(key+4,5);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(key+4,3);
+    c.Store32(key+20,key_words[5]&~1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(key+20,key_words[5]);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,key_words[i+4]);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{0,hash,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,0xfffffffc,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,0xfffffffc,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,0xfffffffc})==0);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,sig_words[i]);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+  });
+}
+
+
+REX_TEST_CASE("metro_io_runtime: original encoded public signature e=65537",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 key=c.Alloc(272),sig=c.Alloc(256),hash=c.Alloc(20),salt=c.Alloc(12);
+    constexpr u32 key_words[]={
+    0x00000020u, 0x00010001u, 0x00000000u, 0x00000000u, 0xFC5F37DEu, 0x94B01009u, 0x576CA9FEu, 0x3292024Au,
+    0x50EB7C43u, 0xABE90A15u, 0x21BC0C34u, 0xE83A6F60u, 0x794DC6D0u, 0xC7FF4527u, 0x85575A82u, 0xCBF6E882u,
+    0xA20E86FFu, 0xF29D8F5Cu, 0xC0756208u, 0x967EB6BEu, 0x5D40B176u, 0xE9397DF8u, 0xF1967A7Cu, 0x7BDCA0AEu,
+    0x89B23269u, 0x28F56B67u, 0xAD609BE7u, 0x97D91FBAu, 0x9C949CD9u, 0x6D1F8B27u, 0x1AC93130u, 0x2CCF7C7Au,
+    0xCC56EDA9u, 0x022E9E3Bu, 0xC1FA4063u, 0x30927E6Fu, 0xD44B752Cu, 0x00A62E5Du, 0x253B10A8u, 0xB5319C70u,
+    0x98A8FE72u, 0x287266B9u, 0xD1CA324Du, 0x4065DFB7u, 0xC8114C61u, 0x2C6D3703u, 0xBBC76B61u, 0xD72C6A72u,
+    0xC2D08765u, 0xDD107FDCu, 0xE327C4DEu, 0xACEFA440u, 0x532443AEu, 0x21A97EA7u, 0x0FC98886u, 0x27FAA338u,
+    0x1E413F5Fu, 0x8A5A3374u, 0x2A3A5A73u, 0x4FF88537u, 0x3B12B311u, 0x1DE6A904u, 0x52D6E1ADu, 0x7F16728Eu,
+    0x5AF45A12u, 0x5DDEB7E6u, 0xE56FAD27u, 0x678A07B5u
+    };
+    constexpr u32 sig_words[]={
+    0x70C801DDu, 0x59E5B756u, 0x14307427u, 0xD81A1DC2u, 0xF0E6FC66u, 0x1D84048Cu, 0x1C360C26u, 0x79433420u,
+    0x6AF78354u, 0x7EBE51F7u, 0xFA69E275u, 0x9C73C615u, 0x3B587834u, 0xE95E87B5u, 0x5CF8AF43u, 0xECEFA05Cu,
+    0x8EC8F18Fu, 0xC6559493u, 0x4E07D75Eu, 0x7C83D186u, 0xE976B6E3u, 0x22D949FEu, 0xBFB99361u, 0xACE039F3u,
+    0x8DDA6B1Fu, 0xD2CCEA19u, 0x7055B4A8u, 0xE4E51E8Fu, 0xD6A2B63Eu, 0xC125CDB9u, 0x5BE18CF9u, 0x60853A30u,
+    0xE66D0DDDu, 0xE314E2CFu, 0xD97726BAu, 0xCCAE5D32u, 0x11CB3AB3u, 0x4B06D6C6u, 0xEEF159FEu, 0x2A0A4B6Bu,
+    0x1024C22Eu, 0x8607D0F0u, 0x0A648D5Cu, 0xBB359D76u, 0x96A3678Au, 0x2788A2BBu, 0xBCD4FAB7u, 0x8D3D1076u,
+    0x050A046Eu, 0xBF26E377u, 0x567F02C4u, 0xB3B757E6u, 0xFB22873Au, 0xF152A05Cu, 0x83BE3FCAu, 0x51D043F2u,
+    0xFCAF8A46u, 0x5E7CC485u, 0x2206240Cu, 0x26F36C5Cu, 0xC783FB73u, 0x540711CBu, 0x78CFB6AEu, 0x7DF3C317u
+    };
+    constexpr u32 hash_words[]={
+    0xF71A4AC5u, 0xCBAA6C4Au, 0x4B06C391u, 0x6559738Bu, 0xE48C644Du
+    };
+    constexpr u32 salt_words[]={
+    0x54455354u, 0x5F534947u, 0x30310000u
+    };
+    for (u32 i=0;i<68;++i)c.Store32(key+i*4,key_words[i]);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,sig_words[i]);
+    for (u32 i=0;i<5;++i)c.Store32(hash+i*4,hash_words[i]);
+    for (u32 i=0;i<3;++i)c.Store32(salt+i*4,salt_words[i]);
+    REQUIRE(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+    for (u32 i=0;i<64;++i)CHECK(c.Load32(sig+i*4)==sig_words[i]);
+    for (u32 i=0;i<68;++i)CHECK(c.Load32(key+i*4)==key_words[i]);
+    for (u32 i:{0u,7u,32u,63u}) {
+      c.Store32(sig+i*4,sig_words[i]^1u);
+      CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+      c.Store32(sig+i*4,sig_words[i]);
+    }
+    c.Store32(hash,hash_words[0]^1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(hash,hash_words[0]);
+    c.Store32(salt,salt_words[0]^1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(salt,salt_words[0]);
+    c.Store32(key+4,5);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(key+4,65537);
+    c.Store32(key+20,key_words[5]&~1u);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    c.Store32(key+20,key_words[5]);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,key_words[i+4]);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{0,hash,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,0xfffffffc,salt,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,0xfffffffc,key})==0);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,0xfffffffc})==0);
+    for (u32 i=0;i<64;++i)c.Store32(sig+i*4,sig_words[i]);
+    CHECK(c.Kernel("XeCryptBnQwBeSigVerify",{sig,hash,salt,key})==1);
+  });
+}

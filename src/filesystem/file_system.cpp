@@ -158,28 +158,43 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
     }
     node = provider.Resolve(string::utf8_join_guest_paths(root->GetPath(), path));
   } else {
-    if (!base.empty()) {
-      auto resolved_parent = ResolveNode(base);
-      if (!resolved_parent) {
-        const bool missing = CodeOf(resolved_parent.error()) == FileSystemError::kNotFound;
-        return missing ? path_not_found() : Err<Opened>(resolved_parent.error());
+    // An exact provider root is a valid open target even when its virtual
+    // parent (e.g. \\Device) is not backed by a mounted filesystem.
+    // ResolveMount preserves the existing first-provider and link rules.
+    if (auto mount = ResolveMount(path, false); mount && mount->relative.empty()) {
+      node = &mount->provider->GetRoot();
+    } else {
+      if (!base.empty()) {
+        auto resolved_parent = ResolveNode(base);
+        if (!resolved_parent) {
+          const bool missing = CodeOf(resolved_parent.error()) == FileSystemError::kNotFound;
+          return missing ? path_not_found() : Err<Opened>(resolved_parent.error());
+        }
+        parent = *resolved_parent;
+        if (!parent->IsDirectory()) {
+          return path_not_found();
+        }
       }
-      parent = *resolved_parent;
-      if (!parent->IsDirectory()) {
-        return path_not_found();
+      if (auto resolved = ResolveNode(path)) {
+        node = *resolved;
       }
-    }
-    if (auto resolved = ResolveNode(path)) {
-      node = *resolved;
     }
   }
 
   if (node) {
+    if (HasFlags(node->GetInfo().attributes, FileAttributes::kDevice) &&
+        (options.create_directory || options.disposition != Disposition::kOpen)) {
+      return Err<Opened>(BuildError(FileSystemError::kUnsupported,
+                                    "offline endpoint supports existing-device opens only"));
+    }
     if (node->IsDirectory() && options.require_file) {
       return Err<Opened>(
           BuildError(FileSystemError::kIsDirectory, std::format("'{}' is a directory", path)));
     }
-    if (parent && parent->HasChildVanished(*node)) {
+    // A linked mount root is not a child of the underlying provider.
+    // Never ask the firmware provider to detach a node owned elsewhere.
+    if (parent && &parent->GetProvider() == &node->GetProvider() &&
+        parent->HasChildVanished(*node)) {
       parent->RemoveChild(*node);
       node = nullptr;
     }
@@ -203,7 +218,8 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
 
   const bool wants_write =
       HasFlags(access, Access::kWriteData) || HasFlags(access, Access::kAppendData);
-  if (wants_write && ((parent && parent->IsReadOnly()) || (node && node->IsReadOnly()))) {
+  if (wants_write && ((parent && (!node || &parent->GetProvider() == &node->GetProvider()) &&
+                       parent->IsReadOnly()) || (node && node->IsReadOnly()))) {
     REXFS_WARN("'{}' is read only, opening it for read", path);
     access = Access::kReadAccess | Access::kReadData;
   }
@@ -257,7 +273,37 @@ Result<Opened> FileSystem::OpenFrom(Node* root, std::string_view requested,
   }
 
   REX_TRY(std::unique_ptr<NodeStream> stream, node->Open(access));
-  return Opened{std::make_unique<NodeFile>(*node, access, std::move(stream)), action};
+  return Opened{std::make_unique<NodeFile>(*node, access, std::move(stream), ChildMountEntries(*node)), action};
+}
+
+std::vector<FileStat> FileSystem::ChildMountEntries(Node& directory) const {
+  std::vector<FileStat> result;
+  if (!directory.IsDirectory()) return result;
+  // Called under the mount-table lock. Snapshot only direct child names
+  // whose current resolution really leads to a different provider.
+  const auto parent = directory.GetAbsolutePath();
+  auto add = [&](std::string_view candidate) {
+    if (candidate.size() <= parent.size() ||
+        !StartsWithComponents(candidate, parent)) return;
+    const auto base = string::utf8_find_base_guest_path(candidate);
+    if (!string::utf8_equal_case(base, parent)) return;
+    auto resolved = ResolveMount(candidate, false);
+    if (!resolved || resolved->provider == &directory.GetProvider()) return;
+    std::lock_guard target_lock(resolved->provider->GetMutex());
+    Node* node = resolved->provider->Resolve(resolved->relative);
+    if (!node || !node->IsDirectory()) return;
+    auto entry = node->GetInfo();
+    entry.name = std::string(string::utf8_find_name_from_guest_path(candidate));
+    if (entry.name.empty() || std::ranges::any_of(result, [&](const auto& previous) {
+          return string::utf8_equal_case(previous.name, entry.name);
+        })) return;
+    entry.path = string::utf8_join_guest_paths(directory.GetPath(), entry.name);
+    entry.absolute_path = std::string(candidate);
+    result.push_back(std::move(entry));
+  };
+  for (const auto& link : links_) add(link.first);
+  for (const auto& provider : providers_) add(provider->GetMountPath());
+  return result;
 }
 
 Result<void> FileSystem::Mount(const MountEntry& entry) {
@@ -329,6 +375,17 @@ std::optional<std::string> FileSystem::FindLink(std::string_view path) const {
   return it->second;
 }
 
+std::optional<std::string> FileSystem::TranslateLink(std::string_view path) const {
+  const auto canonical = string::utf8_canonicalize_guest_path(path);
+  std::lock_guard lock(mutex_);
+  const auto it = std::ranges::find_if(
+      links_, [&](const auto& entry) { return StartsWithComponents(canonical, entry.first); });
+  if (it == links_.end()) {
+    return std::nullopt;
+  }
+  return it->second + canonical.substr(it->first.size());
+}
+
 Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& game_root,
                                                  const std::filesystem::path& update_root,
                                                  MountFlags game_flags) {
@@ -385,7 +442,19 @@ Result<Opened> FileSystem::OpenRelative(IFile& root, std::string_view path,
     return Err<Opened>(BuildError(FileSystemError::kInvalidPath,
                                   "the root file was not opened by this mount table"));
   }
-  return OpenFrom(&file->GetNode(), path, options);
+  // Explicit child aliases (such as the Metro Content and Cache mounts)
+  // must work from an existing partition directory handle as well as from
+  // absolute paths. Keep ordinary same-provider relative opens unchanged.
+  std::lock_guard lock(mutex_);
+  auto& root_node = file->GetNode();
+  const auto absolute = string::utf8_canonicalize_guest_path(
+      string::utf8_join_guest_paths(root_node.GetAbsolutePath(), path));
+  if (root_node.IsDirectory() && StartsWithComponents(absolute, root_node.GetAbsolutePath())) {
+    auto resolved = ResolveMount(absolute, false);
+    if (resolved && resolved->provider != &root_node.GetProvider())
+      return OpenFrom(nullptr, absolute, options);
+  }
+  return OpenFrom(&root_node, path, options);
 }
 
 Result<FileStat> FileSystem::Stat(std::string_view path) {
@@ -404,7 +473,7 @@ Result<std::unique_ptr<IDirectory>> FileSystem::List(std::string_view path,
     return Err<std::unique_ptr<IDirectory>>(
         BuildError(FileSystemError::kNotDirectory, std::format("'{}' is not a directory", path)));
   }
-  return std::unique_ptr<IDirectory>(std::make_unique<NodeDirectory>(*node, pattern));
+  return std::unique_ptr<IDirectory>(std::make_unique<NodeDirectory>(*node, pattern, ChildMountEntries(*node)));
 }
 
 Result<void> FileSystem::CreateDirectories(std::string_view path) {
@@ -449,10 +518,23 @@ Result<void> FileSystem::Move(Node& node, std::string_view to, bool replace_exis
   const std::string name(string::utf8_find_name_from_guest_path(target));
   Node* parent = nullptr;
   if (root) {
-    parent =
-        base.empty()
-            ? root
-            : root->GetProvider().Resolve(string::utf8_join_guest_paths(root->GetPath(), base));
+    if (!root->IsDirectory()) {
+      return Err(BuildError(FileSystemError::kNotDirectory, "rename root is not a directory"));
+    }
+    const auto root_path = root->GetAbsolutePath();
+    const auto target_parent = base.empty() ? root_path : string::utf8_canonicalize_guest_path(
+        string::utf8_join_guest_paths(root_path, base));
+    if (!StartsWithComponents(target_parent, root_path)) {
+      return Err(BuildError(FileSystemError::kInvalidPath, "rename escapes its root directory"));
+    }
+    // Partition-relative Content/Cache names can resolve into an explicit
+    // child provider. The source and resolved destination must still be on
+    // the same actual filesystem: no cross-volume move or firmware write.
+    REX_TRY(Resolved resolved, ResolveMount(target_parent));
+    if (resolved.provider != &node.GetProvider()) {
+      return Err(BuildError(FileSystemError::kNotSameDevice, "rename crosses a mounted volume"));
+    }
+    parent = resolved.provider->Resolve(resolved.relative);
   } else if (base.empty()) {
     parent = node.GetParent();
   } else {
@@ -464,11 +546,7 @@ Result<void> FileSystem::Move(Node& node, std::string_view to, bool replace_exis
     }
     parent = resolved.provider->Resolve(resolved.relative);
   }
-  if (root && &root->GetProvider() != &node.GetProvider()) {
-    return Err(
-        BuildError(FileSystemError::kNotSameDevice,
-                   std::format("'{}' is not on the mount of '{}'", to, node.GetAbsolutePath())));
-  }
+
   if (!parent || !parent->IsDirectory()) {
     return Err(BuildError(FileSystemError::kNotFound,
                           std::format("the folder of '{}' does not exist", to)));

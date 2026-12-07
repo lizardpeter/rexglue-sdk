@@ -24,6 +24,11 @@
 #include <rex/types.h>
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
+#include <cstring>
+#include <atomic>
+#include <cstdlib>
+#include <string_view>
 #include <rex/kernel/object/event_object.h>
 #include <rex/kernel/object/io_completion_object.h>
 #include <rex/kernel/object/symbolic_link_object.h>
@@ -98,25 +103,49 @@ static bool QueueCompletionAPC(u32 apc_routine, u32 apc_context, u32 io_status_b
   return true;
 }
 
+// Read a counted guest name without translating unchecked guest pointers.
+static X_STATUS CheckedAnsiPath(u32 address, std::string& path) {
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  if (!address) return X_STATUS_INVALID_PARAMETER;
+  auto name = guest.Load<X_ANSI_STRING>(address);
+  if (!name) return X_STATUS_ACCESS_VIOLATION;
+  const u16 length = name->length;
+  if (length > static_cast<u16>(name->maximum_length))
+    return X_STATUS_INVALID_PARAMETER;
+  if (!length) return X_STATUS_OBJECT_NAME_INVALID;
+  if (!name->pointer) return X_STATUS_ACCESS_VIOLATION;
+  auto bytes = guest.GetReadOnlySpan(name->pointer, length);
+  if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+  std::string copied(reinterpret_cast<const char*>(bytes->data()), bytes->size());
+  if (copied.find('\0') != std::string::npos) return X_STATUS_OBJECT_NAME_INVALID;
+  path = StripDosDevicePrefix(rex::string::TrimString(std::move(copied)));
+  return X_STATUS_SUCCESS;
+}
+
 u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
                        GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs,
                        GuestPtrT<X_IO_STATUS_BLOCK> io_status_block,
                        [[maybe_unused]] MappedU64 allocation_size_ptr, u32 file_attributes,
                        u32 share_access, u32 creation_disposition, u32 create_options) {
-  if (!object_attrs) {
-    // object_attrs is not optional, though some titles pass null.
+  const u32 attributes_address = object_attrs.GetGuestAddress();
+  const u32 handle_address = handle_out.GetGuestAddress();
+  const u32 status_address = io_status_block.GetGuestAddress();
+  if (!attributes_address || !handle_address ||
+      creation_disposition > std::to_underlying(filesystem::Disposition::kOverwriteIf))
     return X_STATUS_INVALID_PARAMETER;
-  }
-  if (creation_disposition > std::to_underlying(filesystem::Disposition::kOverwriteIf)) {
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  if (!guest.GetWritableSpan(handle_address, sizeof(be_u32)) ||
+      (status_address && !guest.GetWritableSpan(status_address, sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (status_address &&
+      u64{handle_address} < u64{status_address} + sizeof(X_IO_STATUS_BLOCK) &&
+      u64{status_address} < u64{handle_address} + sizeof(be_u32))
     return X_STATUS_INVALID_PARAMETER;
-  }
-  REX_ASSERT(handle_out != nullptr);
-
-  auto object_name = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_ANSI_STRING*>(
-      object_attrs->name_ptr);
-
-  auto target_path = StripDosDevicePrefix(
-      kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), object_name));
+  const auto attributes = guest.Load<X_OBJECT_ATTRIBUTES>(attributes_address);
+  if (!attributes) return X_STATUS_ACCESS_VIOLATION;
+  std::string target_path;
+  if (const auto status = CheckedAnsiPath(attributes->name_ptr, target_path);
+      status != X_STATUS_SUCCESS) return status;
   REXKRNL_TRACE(
       "NtCreateFile "
       "path={} access={:#x} attrs={:#x} share={:#x} disp={:#x} options={:#x}",
@@ -130,8 +159,8 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
 
   Pinned<FileObject> root_file;
   // 0xFFFFFFFD is ObDosDevices.
-  if (object_attrs->root_directory != 0xFFFFFFFD && object_attrs->root_directory != 0) {
-    root_file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(object_attrs->root_directory);
+  if (attributes->root_directory != 0xFFFFFFFD && attributes->root_directory != 0) {
+    root_file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(attributes->root_directory);
     if (!root_file) {
       return X_STATUS_INVALID_HANDLE;
     }
@@ -172,12 +201,26 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
     result = ToXStatus(added);
   }
 
-  if (io_status_block) {
-    io_status_block->status = result;
-    io_status_block->information = static_cast<u32>(file_action);
+  if (std::getenv("X360_METRO_BOOT")) {
+    const auto slash=target_path.find_last_of("/\\");
+    const auto name=std::string_view(target_path).substr(slash==std::string::npos?0:slash+1);
+    if(name.ends_with(".xtt") || name.ends_with(".XTT") ||
+       name.ends_with(".xzp") || name.ends_with(".XZP") ||
+       name.ends_with(".xur") || name.ends_with(".XUR")) {
+      static std::atomic_uint count{0};
+      const auto n=count.fetch_add(1,std::memory_order_relaxed)+1;
+      if(n<=96 || (n&(n-1))==0)
+        REXKRNL_INFO("METRO_UI_OPEN name={} status={:08X} handle={:08X} count={} share={:08X} options={:08X}",
+                     name,static_cast<u32>(result),handle,n,share_access,create_options);
+    }
   }
-
-  *handle_out = handle;
+  if (status_address) {
+    X_IO_STATUS_BLOCK block{};
+    block.status = result;
+    block.information = static_cast<u32>(file_action);
+    if (!guest.Store(status_address, block)) return X_STATUS_ACCESS_VIOLATION;
+  }
+  if (!guest.Store(handle_address, be_u32{handle})) return X_STATUS_ACCESS_VIOLATION;
   if (XFAILED(result)) {
     REXKRNL_WARN(
         "NtCreateFile failed "
@@ -194,9 +237,12 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
 
 u32 NtOpenFile_entry(MappedU32 handle_out, u32 desired_access,
                      GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs,
-                     GuestPtrT<X_IO_STATUS_BLOCK> io_status_block, u32 open_options) {
+                     GuestPtrT<X_IO_STATUS_BLOCK> io_status_block, u32 share_access,
+                     u32 open_options) {
+  // Original PPC 922186D0: r7 is share access (1), r8 is open options (0x60).
+  // Losing r8 turns a synchronous regular-file request into directory flags.
   return NtCreateFile_entry(handle_out, desired_access, object_attrs, io_status_block, nullptr, 0,
-                            0, std::to_underlying(filesystem::Disposition::kOpen), open_options);
+                            share_access, std::to_underlying(filesystem::Disposition::kOpen), open_options);
 }
 
 /**
@@ -214,7 +260,16 @@ u32 NtOpenFile_entry(MappedU32 handle_out, u32 desired_access,
 u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_ptr,
                      MappedVoid apc_context, GuestPtrT<X_IO_STATUS_BLOCK> io_status_block,
                      MappedVoid buffer, u32 buffer_length, MappedU64 byte_offset_ptr) {
-  u64 byte_offset = byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : 0;
+  auto& guest_memory = kernel::GetCurrent().GetGuestMemory();
+  u64 byte_offset = ~u64{0};
+  if (const auto address = byte_offset_ptr.GetGuestAddress()) {
+    auto value = guest_memory.Load<be_u64>(address);
+    if (!value) return X_STATUS_ACCESS_VIOLATION;
+    byte_offset = *value;
+  }
+  if (const auto address = io_status_block.GetGuestAddress();
+      address && !guest_memory.GetWritableSpan(address, sizeof(X_IO_STATUS_BLOCK)))
+    return X_STATUS_ACCESS_VIOLATION;
   const bool apc_requested = (static_cast<u32>(apc_routine_ptr) & ~1u) != 0;
   REXKRNL_TRACE(
       "NtReadFile "
@@ -240,7 +295,7 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_p
   if (XSUCCEEDED(result)) {
     u32 bytes_read = 0;
     result = file->Read(kernel::GetCurrent(), buffer.GetGuestAddress(), buffer_length,
-                        byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1, &bytes_read,
+                        byte_offset, &bytes_read,
                         apc_context.GetGuestAddress());
 
     if (!IsErrorStatus(result)) {
@@ -283,6 +338,16 @@ u32 NtReadFile_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_p
 u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_routine_ptr,
                             MappedVoid apc_context, GuestPtrT<X_IO_STATUS_BLOCK> io_status_block,
                             MappedU32 segment_array, u32 length, MappedU64 byte_offset_ptr) {
+  auto& guest_memory = kernel::GetCurrent().GetGuestMemory();
+  u64 byte_offset = ~u64{0};
+  if (const auto address = byte_offset_ptr.GetGuestAddress()) {
+    auto value = guest_memory.Load<be_u64>(address);
+    if (!value) return X_STATUS_ACCESS_VIOLATION;
+    byte_offset = *value;
+  }
+  if (const auto address = io_status_block.GetGuestAddress();
+      address && !guest_memory.GetWritableSpan(address, sizeof(X_IO_STATUS_BLOCK)))
+    return X_STATUS_ACCESS_VIOLATION;
   X_STATUS result = X_STATUS_SUCCESS;
 
   bool signal_event = false;
@@ -299,7 +364,7 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_ro
   if (XSUCCEEDED(result)) {
     u32 bytes_read = 0;
     result = file->ReadScatter(kernel::GetCurrent(), segment_array.GetGuestAddress(), length,
-                               byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1,
+                               byte_offset,
                                &bytes_read, apc_context.GetGuestAddress());
 
     if (!IsErrorStatus(result)) {
@@ -326,6 +391,19 @@ u32 NtReadFileScatter_entry(u32 file_handle, u32 event_handle, MappedVoid apc_ro
 u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, MappedVoid apc_context,
                       GuestPtrT<X_IO_STATUS_BLOCK> io_status_block, MappedVoid buffer,
                       u32 buffer_length, MappedU64 byte_offset_ptr) {
+  auto& guest_memory = kernel::GetCurrent().GetGuestMemory();
+  u64 byte_offset = ~u64{0};
+  if (const auto address = byte_offset_ptr.GetGuestAddress()) {
+    auto value = guest_memory.Load<be_u64>(address);
+    if (!value) return X_STATUS_ACCESS_VIOLATION;
+    byte_offset = *value;
+  }
+  if (const auto address = io_status_block.GetGuestAddress();
+      address && !guest_memory.GetWritableSpan(address, sizeof(X_IO_STATUS_BLOCK)))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (buffer_length && (!buffer.GetGuestAddress() ||
+      !guest_memory.GetReadOnlySpan(buffer.GetGuestAddress(), buffer_length)))
+    return X_STATUS_ACCESS_VIOLATION;
   X_STATUS result = X_STATUS_SUCCESS;
 
   bool signal_event = false;
@@ -342,7 +420,7 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, Mapped
   if (XSUCCEEDED(result)) {
     u32 bytes_written = 0;
     result = file->Write(kernel::GetCurrent(), buffer.GetGuestAddress(), buffer_length,
-                         byte_offset_ptr ? static_cast<u64>(*byte_offset_ptr) : -1, &bytes_written,
+                         byte_offset, &bytes_written,
                          apc_context.GetGuestAddress());
 
     if (!IsErrorStatus(result)) {
@@ -369,6 +447,10 @@ u32 NtWriteFile_entry(u32 file_handle, u32 event_handle, u32 apc_routine, Mapped
 u32 NtCreateIoCompletion_entry(MappedU32 handle_out, [[maybe_unused]] u32 desired_access,
                                [[maybe_unused]] MappedVoid object_attrs,
                                u32 num_concurrent_threads) {
+  auto& memory=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=handle_out.GetGuestAddress();
+  if (!output) return X_STATUS_INVALID_PARAMETER;
+  if (!memory.GetWritableSpan(output,sizeof(be_u32))) return X_STATUS_ACCESS_VIOLATION;
   X_HANDLE handle = 0;
   auto& table = kernel::GetCurrent().GetObjectTable();
   ObjectBlock block = table.AllocateObjectBlock(kIOCompletionObjectSize, ObjectType::kIOCompletion,
@@ -393,8 +475,9 @@ u32 NtCreateIoCompletion_entry(MappedU32 handle_out, [[maybe_unused]] u32 desire
     handle = *added;
   }
   X_STATUS status = ToXStatus(added);
-  if (XSUCCEEDED(status) && handle_out) {
-    *handle_out = handle;
+  if (XSUCCEEDED(status) && !memory.Store(output,be_u32{handle})) {
+    (void)table.Close(handle);
+    return X_STATUS_ACCESS_VIOLATION;
   }
 
   return status;
@@ -410,36 +493,42 @@ u32 NtSetIoCompletion_entry(u32 handle, u32 key_context, u32 apc_context, u32 co
   notification.num_bytes = num_bytes;
   notification.status = completion_status;
 
-  port->Queue(notification);
-  return X_STATUS_SUCCESS;
+  return port->Queue(notification) ? X_STATUS_SUCCESS : X_STATUS_INSUFFICIENT_RESOURCES;
 }
 
 u32 NtRemoveIoCompletion_entry(u32 handle, MappedU32 key_context, MappedU32 apc_context,
                                GuestPtrT<X_IO_STATUS_BLOCK> io_status_block, MappedU64 timeout) {
-  X_STATUS status = X_STATUS_SUCCESS;
-
   REX_KERNEL_LOOKUP(port, IOCompletionObject, handle);
-
-  u64 timeout_ticks =
-      timeout ? static_cast<u32>(*timeout) : static_cast<u64>(std::numeric_limits<i64>::min());
-  IONotification notification;
-  if (port->Wait(timeout_ticks, &notification)) {
-    if (key_context) {
-      *key_context = notification.key;
-    }
-    if (apc_context) {
-      *apc_context = notification.apc_context;
-    }
-
-    if (io_status_block) {
-      io_status_block->status = notification.status;
-      io_status_block->information = notification.num_bytes;
-    }
-  } else {
-    status = X_STATUS_TIMEOUT;
+  auto& memory=kernel::GetCurrent().GetGuestMemory();
+  const u32 key=key_context.GetGuestAddress(), context=apc_context.GetGuestAddress();
+  const u32 status=io_status_block.GetGuestAddress();
+  // Validate before waiting: an invalid output must not consume a queued
+  // notification, and timeout is an entire signed 64-bit guest interval.
+  if ((key && !memory.GetWritableSpan(key,sizeof(be_u32))) ||
+      (context && !memory.GetWritableSpan(context,sizeof(be_u32))) ||
+      (status && !memory.GetWritableSpan(status,sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  u64 timeout_ticks=static_cast<u64>(std::numeric_limits<i64>::min());
+  if (const u32 address=timeout.GetGuestAddress()) {
+    auto value=memory.Load<be_u64>(address);
+    if (!value) return X_STATUS_ACCESS_VIOLATION;
+    timeout_ticks=*value;
   }
-
-  return status;
+  IONotification notification{};
+  if (!port->Wait(timeout_ticks,&notification)) return X_STATUS_TIMEOUT;
+  // The guest owns the buffers for the duration of this call. Check again
+  // at publication rather than blindly dereferencing a stale mapped view.
+  if (key && !memory.Store(key,be_u32{notification.key}))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (context && !memory.Store(context,be_u32{notification.apc_context}))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (status) {
+    X_IO_STATUS_BLOCK result{};
+    result.status=notification.status;
+    result.information=notification.num_bytes;
+    if (!memory.Store(status,result)) return X_STATUS_ACCESS_VIOLATION;
+  }
+  return X_STATUS_SUCCESS;
 }
 
 static Result<filesystem::FileStat> StatRelative(filesystem::IFile& root, std::string_view path) {
@@ -450,26 +539,21 @@ static Result<filesystem::FileStat> StatRelative(filesystem::IFile& root, std::s
 
 u32 NtQueryFullAttributesFile_entry(GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs,
                                     GuestPtrT<X_FILE_NETWORK_OPEN_INFORMATION> file_info) {
-  auto object_name = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_ANSI_STRING*>(
-      object_attrs->name_ptr);
-  auto path_str =
-      kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), object_name);
-  REXKRNL_TRACE(
-      "NtQueryFullAttributesFile "
-      "path={}",
-      path_str);
-
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  const auto output = file_info.GetGuestAddress();
+  if (!output || !guest.GetWritableSpan(output,sizeof(X_FILE_NETWORK_OPEN_INFORMATION)))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (!object_attrs.GetGuestAddress()) return X_STATUS_INVALID_PARAMETER;
+  const auto attributes = guest.Load<X_OBJECT_ATTRIBUTES>(object_attrs.GetGuestAddress());
+  if (!attributes) return X_STATUS_ACCESS_VIOLATION;
+  std::string target_path;
+  if (const auto status=CheckedAnsiPath(attributes->name_ptr,target_path);
+      status!=X_STATUS_SUCCESS) return status;
   Pinned<FileObject> root_file;
-  // 0xFFFFFFFD is ObDosDevices.
-  if (object_attrs->root_directory != 0xFFFFFFFD && object_attrs->root_directory != 0) {
-    root_file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(object_attrs->root_directory);
-    if (!root_file) {
-      return X_STATUS_INVALID_HANDLE;
-    }
+  if (attributes->root_directory!=0xFFFFFFFD && attributes->root_directory!=0) {
+    root_file=kernel::GetCurrent().GetObjectTable().Get<FileObject>(attributes->root_directory);
+    if (!root_file) return X_STATUS_INVALID_HANDLE;
   }
-
-  auto target_path = StripDosDevicePrefix(
-      kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), object_name));
 
   if (!IsValidPath(target_path, PathUse::kExisting)) {
     return X_STATUS_OBJECT_NAME_INVALID;
@@ -506,21 +590,43 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
     return X_STATUS_INFO_LENGTH_MISMATCH;
   }
 
-  X_STATUS result = X_STATUS_UNSUCCESSFUL;
-  u32 info = 0;
-
-  auto file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(file_handle);
-  auto name = kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), file_name);
-
-  if (!IsValidPath(name, PathUse::kPattern)) {
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=file_info_ptr.GetGuestAddress();
+  const u32 iosb=io_status_block.GetGuestAddress();
+  if (!output || !guest.GetWritableSpan(output,length) ||
+      (iosb && !guest.GetWritableSpan(iosb,sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (iosb && u64{output}<u64{iosb}+sizeof(X_IO_STATUS_BLOCK) &&
+      u64{iosb}<u64{output}+length) return X_STATUS_INVALID_PARAMETER;
+  auto event=kernel::GetCurrent().GetObjectTable().Get<EventObject>(event_handle);
+  if (event_handle && !event) return X_STATUS_INVALID_HANDLE;
+  if ((apc_routine & ~3u) && !KernelThread::GetCallingThread())
     return X_STATUS_INVALID_PARAMETER;
+  std::string name;
+  if (const u32 address=file_name.GetGuestAddress()) {
+    const auto desc=guest.Load<X_ANSI_STRING>(address);
+    if (!desc) return X_STATUS_ACCESS_VIOLATION;
+    const u16 count=desc->length;
+    if (count>static_cast<u16>(desc->maximum_length)) return X_STATUS_INVALID_PARAMETER;
+    if (count) {
+      if (!desc->pointer) return X_STATUS_ACCESS_VIOLATION;
+      auto bytes=guest.GetReadOnlySpan(desc->pointer,count);
+      if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+      name.assign(reinterpret_cast<const char*>(bytes->data()),bytes->size());
+    }
   }
+  if (name.find('\0')!=std::string::npos || name.find_first_of("\\/")!=std::string::npos ||
+      !IsValidPath(name,PathUse::kPattern)) return X_STATUS_INVALID_PARAMETER;
+  X_STATUS result=X_STATUS_UNSUCCESSFUL;
+  u32 info=0;
+  auto file=kernel::GetCurrent().GetObjectTable().Get<FileObject>(file_handle);
 
   if (file) {
     result =
         file->QueryDirectory(kernel::GetCurrent(), file_info_ptr, length, name, restart_scan != 0);
     if (XSUCCEEDED(result)) {
-      info = length;
+      info = offsetof(X_FILE_DIRECTORY_INFORMATION,file_name) +
+             static_cast<u32>(file_info_ptr->file_name_length);
     }
   } else {
     result = X_STATUS_INVALID_HANDLE;
@@ -547,8 +653,14 @@ u32 NtQueryDirectoryFile_entry(u32 file_handle, u32 event_handle, u32 apc_routin
 }
 
 u32 NtFlushBuffersFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_status_block) {
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=io_status_block.GetGuestAddress();
+  if (output && !guest.GetWritableSpan(output,sizeof(X_IO_STATUS_BLOCK)))
+    return X_STATUS_ACCESS_VIOLATION;
   X_STATUS result = X_STATUS_INVALID_HANDLE;
   if (auto file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(file_handle)) {
+    // Flush shares the same lock as writes, rename and truncate.
+    std::lock_guard lock(file->file_lock);
     auto flushed = file->file->Flush();
     result = flushed ? X_STATUS_SUCCESS : ToXStatus(flushed.error());
   }
@@ -561,36 +673,42 @@ u32 NtFlushBuffersFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_st
   return result;
 }
 
+static X_STATUS LookupSymbolicLinkTarget(u32 attributes, std::string& path,
+                                         std::string& resolved, bool translate_path = false) {
+  if (!attributes) return X_STATUS_INVALID_PARAMETER;
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const auto attrs=guest.Load<X_OBJECT_ATTRIBUTES>(attributes);
+  if (!attrs) return X_STATUS_ACCESS_VIOLATION;
+  if (const auto status=CheckedAnsiPath(attrs->name_ptr,path);
+      status!=X_STATUS_SUCCESS) return status;
+  if (!IsValidPath(path,PathUse::kExisting)) return X_STATUS_OBJECT_NAME_INVALID;
+  auto& fs=*kernel::GetCurrentState().GetFileSystem();
+  auto link=translate_path ? fs.TranslateLink(path) : fs.FindLink(path);
+  if (!link) return X_STATUS_OBJECT_NAME_NOT_FOUND;
+  resolved=std::move(*link);
+  return X_STATUS_SUCCESS;
+}
+
 u32 NtOpenSymbolicLinkObject_entry(MappedU32 handle_out,
                                    GuestPtrT<X_OBJECT_ATTRIBUTES> object_attrs) {
-  REX_KERNEL_REQUIRE_NONNULL(object_attrs);
-  REX_ASSERT(handle_out != nullptr);
-
-  auto object_name = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_ANSI_STRING*>(
-      object_attrs->name_ptr);
-
-  auto target_path = StripDosDevicePrefix(
-      kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(), object_name));
-
-  if (!IsValidPath(target_path, PathUse::kExisting)) {
-    return X_STATUS_OBJECT_NAME_INVALID;
-  }
-
-  std::optional<std::string> link_path =
-      kernel::GetCurrentState().GetFileSystem()->FindLink(target_path);
-  if (!link_path) {
-    return X_STATUS_OBJECT_NAME_NOT_FOUND;
-  }
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=handle_out.GetGuestAddress();
+  const u32 attributes=object_attrs.GetGuestAddress();
+  if (!attributes || !output) return X_STATUS_INVALID_PARAMETER;
+  if (!guest.GetWritableSpan(output,sizeof(be_u32))) return X_STATUS_ACCESS_VIOLATION;
+  std::string target_path,link_path;
+  if (const auto status=LookupSymbolicLinkTarget(attributes,target_path,link_path);
+      status!=X_STATUS_SUCCESS) return status;
 
   X_HANDLE handle = kXInvalidHandleValue;
   auto& table = kernel::GetCurrent().GetObjectTable();
   ObjectBlock block =
-      table.AllocateObjectBlock(kSymbolicLinkObjectSize + static_cast<u32>(link_path->size()),
+      table.AllocateObjectBlock(kSymbolicLinkObjectSize + static_cast<u32>(link_path.size()),
                                 ObjectType::kSymbolicLink, ObjectBlockHeap::kSystem);
   if (!block.address) {
     return X_STATUS_NO_MEMORY;
   }
-  auto added = table.Emplace<SymbolicLinkObject>(AddOptions{{}, block}, target_path, *link_path);
+  auto added = table.Emplace<SymbolicLinkObject>(AddOptions{{}, block}, target_path, link_path);
   if (added) {
     handle = *added;
   }
@@ -599,8 +717,33 @@ u32 NtOpenSymbolicLinkObject_entry(MappedU32 handle_out,
     return status;
   }
 
-  *handle_out = handle;
+  if (!guest.Store(output,be_u32{handle})) {
+    (void)table.Close(handle);
+    return X_STATUS_ACCESS_VIOLATION;
+  }
 
+  return X_STATUS_SUCCESS;
+}
+
+static u32 CopySymbolicLinkTarget(u32 address, std::string_view target) {
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  if (!address || !guest.GetWritableSpan(address,sizeof(X_ANSI_STRING)))
+    return X_STATUS_ACCESS_VIOLATION;
+  auto descriptor=guest.Load<X_ANSI_STRING>(address);
+  if (!descriptor) return X_STATUS_ACCESS_VIOLATION;
+  const size_t length=std::min(static_cast<size_t>(static_cast<u16>(descriptor->maximum_length)),
+                               target.size());
+  if (length) {
+    const u32 buffer=descriptor->pointer;
+    if (!buffer) return X_STATUS_ACCESS_VIOLATION;
+    if (u64{buffer}<u64{address}+sizeof(X_ANSI_STRING) &&
+        u64{address}<u64{buffer}+length) return X_STATUS_INVALID_PARAMETER;
+    auto bytes=guest.GetWritableSpan(buffer,static_cast<u32>(length));
+    if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+    std::memcpy(bytes->data(),target.data(),length);
+  }
+  descriptor->length=static_cast<u16>(length);
+  if (!guest.Store(address,*descriptor)) return X_STATUS_ACCESS_VIOLATION;
   return X_STATUS_SUCCESS;
 }
 
@@ -613,14 +756,16 @@ u32 NtQuerySymbolicLinkObject_entry(u32 handle, GuestPtrT<X_ANSI_STRING> target)
   if (!symlink) {
     return X_STATUS_OBJECT_TYPE_MISMATCH;
   }
-  auto length = std::min(static_cast<size_t>(target->maximum_length), symlink->target.size());
-  if (length > 0) {
-    auto target_buf =
-        kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual(target->pointer);
-    std::memcpy(target_buf, symlink->target.c_str(), length);
-  }
-  target->length = static_cast<u16>(length);
-  return X_STATUS_SUCCESS;
+  return CopySymbolicLinkTarget(target.GetGuestAddress(),symlink->target);
+}
+
+u32 ObTranslateSymbolicLink_entry(u32 attributes, u32 output) {
+  // The original XAM caller at 8167FD34 passes object attributes and a
+  // caller-owned ANSI_STRING, with no symbolic-link handle to close.
+  std::string path,target;
+  if (const auto status=LookupSymbolicLinkTarget(attributes,path,target,true);
+      status!=X_STATUS_SUCCESS) return status;
+  return CopySymbolicLinkTarget(output,target);
 }
 
 u32 FscGetCacheElementCount_entry([[maybe_unused]] u32 r3) {
@@ -677,56 +822,101 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
     return X_STATUS_OBJECT_TYPE_MISMATCH;
   }
 
-  const u32 cache_size = 0xFF000;
-
-  constexpr u32 kXIOCTLDiskGetDriveGeometry = 0x70000;
-  constexpr u32 kXIOCTLDiskGetPartitionInfo = 0x74004;
-
-  u32 information = 0;
-  if (io_control_code == kXIOCTLDiskGetDriveGeometry) {
-    if (output_buffer_len < 0x8) {
-      REX_ASSERT_ALWAYS();
-      return X_STATUS_BUFFER_TOO_SMALL;
+  // An unavailable device endpoint is neither a disk nor an auth provider.
+  // Never apply the utility-drive geometry success path to it.
+  const auto endpoint_file=kernel::GetCurrent().GetObjectTable().Get<FileObject>(handle);
+  if (!endpoint_file) return X_STATUS_INVALID_HANDLE;
+  const auto device_info = endpoint_file->file->GetInfo();
+  if (HasFlags(device_info.attributes, filesystem::FileAttributes::kDevice)) {
+    // Retail 17559 queues 00474000 when the device-notification list is empty
+    // (8015A320 -> 8015A1B0 -> 801593E8). A pending request has no output,
+    // completion status, signal or APC until a notification is delivered.
+    if (io_control_code == 0x00474000 &&
+        device_info.absolute_path == R"(\Device\DeviceAuth)" &&
+        !endpoint_file->is_synchronous && !event_handle && apc_routine) {
+      if (input_buffer.GetGuestAddress() || input_buffer_len)
+        return X_STATUS_INVALID_PARAMETER;
+      if (output_buffer_len < sizeof(be_u32)) return X_STATUS_BUFFER_TOO_SMALL;
+      auto* thread = KernelThread::GetCallingThread();
+      if (!thread) return X_STATUS_INVALID_PARAMETER;
+      auto& memory = kernel::GetCurrent().GetGuestMemory();
+      const u32 output = output_buffer.GetGuestAddress();
+      if (!output || !io_status_block || !memory.GetWritableSpan(output, sizeof(be_u32)) ||
+          !memory.GetWritableSpan(io_status_block, sizeof(X_IO_STATUS_BLOCK)))
+        return X_STATUS_ACCESS_VIOLATION;
+      if (u64{output} < u64{io_status_block} + sizeof(X_IO_STATUS_BLOCK) &&
+          u64{io_status_block} < u64{output} + sizeof(be_u32))
+        return X_STATUS_INVALID_PARAMETER;
+      {
+        std::lock_guard lock(endpoint_file->file_lock);
+        auto& pending = endpoint_file->pending_device_notifications;
+        for (const auto& request : pending) {
+          if (request.io_status_block == io_status_block) return X_STATUS_INVALID_PARAMETER;
+        }
+        // Bound allocations per open. The file owns the queue and retires it
+        // at destruction. The offline endpoint has no notification producer.
+        if (pending.size() >= 64) return X_STATUS_INSUFFICIENT_RESOURCES;
+        pending.push_back({io_status_block, output, apc_routine, apc_context, thread->GetThreadID()});
+      }
+      REXKRNL_DEBUG("METRO_OFFLINE_DEVICE pending_ioctl=00474000");
+      return X_STATUS_PENDING;
     }
-    auto* geometry = output_buffer.As<X_DISK_CACHE_GEOMETRY*>();
-    geometry->sector_count = cache_size / 512;
-    geometry->sector_size = 512;
-    information = sizeof(X_DISK_CACHE_GEOMETRY);
-  } else if (io_control_code == kXIOCTLDiskGetPartitionInfo) {
-    if (output_buffer_len < 0x10) {
-      REX_ASSERT_ALWAYS();
-      return X_STATUS_BUFFER_TOO_SMALL;
-    }
-    auto* partition = output_buffer.As<X_DISK_CACHE_PARTITION*>();
-    partition->start_offset = 0;
-    partition->length = cache_size;
-    information = sizeof(X_DISK_CACHE_PARTITION);
-  } else if (io_control_code == 0x4D028) {
-    // IDE pass-through is not available on the hosted filesystem. Never
-    // forward guest ATA commands to a physical host drive or claim success.
-    // This is an immediate error, not a queued completion: leave the
-    // output buffer, IO status block and event untouched.
-    const auto opened_file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(handle);
-    if (!opened_file) return X_STATUS_INVALID_HANDLE;
-    REXKRNL_WARN("Hosted IDE pass-through unsupported: path={} input_bytes={} output_bytes={}",
-                 opened_file->GetAbsolutePath(), input_buffer_len, output_buffer_len);
+    REXKRNL_WARN("METRO_OFFLINE_DEVICE unsupported_ioctl={:08X} input_bytes={} output_bytes={}",
+                 io_control_code,input_buffer_len,output_buffer_len);
     return X_STATUS_NOT_SUPPORTED;
-  } else {
-    REX_KERNEL_STUB("NtDeviceIoControlFile(0x{:X})", static_cast<u32>(io_control_code));
-    REX_ASSERT_ALWAYS();
-    return X_STATUS_INVALID_PARAMETER;
+  }
+  // Preserve the established utility-drive geometry contract. Other
+  // hosted files do not expose a physical device control provider.
+  constexpr u32 cache_size = 0xFF000;
+  constexpr u32 kGeometry = 0x70000;
+  constexpr u32 kPartition = 0x74004;
+  if (io_control_code != kGeometry && io_control_code != kPartition) {
+    // No physical command is forwarded, and no guest output or completion
+    // is fabricated for a request that the hosted provider cannot perform.
+    REXKRNL_WARN("METRO_IOCTL unsupported code=0x{:08X} input_bytes={} output_bytes={}",
+                 io_control_code, input_buffer_len, output_buffer_len);
+    return X_STATUS_NOT_SUPPORTED;
   }
 
+  const u32 information = io_control_code == kGeometry
+      ? sizeof(X_DISK_CACHE_GEOMETRY) : sizeof(X_DISK_CACHE_PARTITION);
+  if (output_buffer_len < information) return X_STATUS_BUFFER_TOO_SMALL;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  const u32 output_address = output_buffer.GetGuestAddress();
+  if (!output_address || !memory.GetWritableSpan(output_address, information))
+    return X_STATUS_ACCESS_VIOLATION;
   if (io_status_block) {
-    auto* status_block =
-        kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<X_IO_STATUS_BLOCK*>(
-            io_status_block);
-    status_block->status = X_STATUS_SUCCESS;
-    status_block->information = information;
+    if (!memory.GetWritableSpan(io_status_block, sizeof(X_IO_STATUS_BLOCK)))
+      return X_STATUS_ACCESS_VIOLATION;
+    if (u64{output_address} < u64{io_status_block} + sizeof(X_IO_STATUS_BLOCK) &&
+        u64{io_status_block} < u64{output_address} + information)
+      return X_STATUS_INVALID_PARAMETER;
   }
-  if (auto ev = kernel::GetCurrent().GetObjectTable().Get<EventObject>(event_handle)) {
-    ev->Set();
+  auto event = kernel::GetCurrent().GetObjectTable().Get<EventObject>(event_handle);
+  if (event_handle && !event) return X_STATUS_INVALID_HANDLE;
+  if ((apc_routine & ~3u) && !KernelThread::GetCallingThread())
+    return X_STATUS_INVALID_PARAMETER;
+
+  // Checked spans are resolved before mutation. Use a local, endian-aware
+  // object rather than dereferencing an unvalidated mapped guest pointer.
+  if (io_control_code == kGeometry) {
+    X_DISK_CACHE_GEOMETRY geometry{};
+    geometry.sector_count = cache_size / 512;
+    geometry.sector_size = 512;
+    if (!memory.Store(output_address, geometry)) return X_STATUS_ACCESS_VIOLATION;
+  } else {
+    X_DISK_CACHE_PARTITION partition{};
+    partition.start_offset = 0;
+    partition.length = cache_size;
+    if (!memory.Store(output_address, partition)) return X_STATUS_ACCESS_VIOLATION;
   }
+  if (io_status_block) {
+    X_IO_STATUS_BLOCK status_block{};
+    status_block.status = X_STATUS_SUCCESS;
+    status_block.information = information;
+    if (!memory.Store(io_status_block, status_block)) return X_STATUS_ACCESS_VIOLATION;
+  }
+  if (event) event->Set();
   QueueCompletionAPC(apc_routine, apc_context, io_status_block, X_STATUS_SUCCESS);
   return X_STATUS_SUCCESS;
 }
@@ -743,29 +933,83 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
  * @param out_struct Receives the guest address of the device structure.
  * @return X_STATUS_SUCCESS.
  */
-u32 IoCreateDevice_entry([[maybe_unused]] u32 device_struct, [[maybe_unused]] u32 r4,
-                         [[maybe_unused]] u32 r5, [[maybe_unused]] u32 r6, [[maybe_unused]] u32 r7,
-                         MappedU32 out_struct) {
-  auto out_guest = kernel::GetCurrentState().GetAddressSpace()->SystemHeapAlloc(0x24);
-
-  auto out = kernel::GetCurrentState().GetAddressSpace()->TranslateVirtual<u8*>(out_guest);
-  memset(out, 0, 0x24);
-
-  auto out_guest2 = kernel::GetCurrentState().GetAddressSpace()->SystemHeapAlloc(0x1000);
-  memory::store<be_u32>(out + 0x18, out_guest2);
-
-  *out_struct = out_guest;
+// Compatibility allocation for the utility-drive caller. Original XAM
+// writes a DWORD at device+0x24 and reads the extension at +0x18.
+// This is storage only, not a registered STFS or hardware device.
+u32 IoCreateDevice_entry([[maybe_unused]] u32 driver, u32 extension_bytes,
+                         [[maybe_unused]] u32 name, [[maybe_unused]] u32 type,
+                         [[maybe_unused]] u32 exclusive, u32 out_struct) {
+  auto& state = kernel::GetCurrentState();
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  if (!out_struct || !guest.GetWritableSpan(out_struct, sizeof(be_u32)))
+    return X_STATUS_ACCESS_VIOLATION;
+  constexpr u32 kDeviceBytes = 0x28;
+  constexpr u32 kLegacyExtensionBytes = 0x1000;
+  constexpr u32 kMaximumExtensionBytes = 0x100000;
+  if (extension_bytes > kMaximumExtensionBytes)
+    return X_STATUS_INVALID_PARAMETER;
+  const u32 bytes = extension_bytes > kLegacyExtensionBytes
+                        ? extension_bytes : kLegacyExtensionBytes;
+  std::lock_guard lock(state.metro_utility_device_mutex);
+  auto device = guest.Allocate(kDeviceBytes, 16, GuestProtect::kReadWrite, GuestHeap::kSystem);
+  if (!device) return X_STATUS_NO_MEMORY;
+  auto extension = guest.Allocate(bytes, 16, GuestProtect::kReadWrite, GuestHeap::kSystem);
+  if (!extension) {
+    (void)guest.Free(*device);
+    return X_STATUS_NO_MEMORY;
+  }
+  auto header = guest.GetWritableSpan(*device, kDeviceBytes);
+  auto payload = guest.GetWritableSpan(*extension, bytes);
+  if (!header || !payload) {
+    (void)guest.Free(*extension);
+    (void)guest.Free(*device);
+    return X_STATUS_ACCESS_VIOLATION;
+  }
+  std::memset(header->data(), 0, header->size());
+  std::memset(payload->data(), 0, payload->size());
+  const auto inserted = state.metro_utility_devices.emplace(*device, *extension).second;
+  if (!inserted || !guest.Store(*device + 0x18, be_u32{*extension}) ||
+      !guest.Store(out_struct, be_u32{*device})) {
+    if (inserted) state.metro_utility_devices.erase(*device);
+    (void)guest.Free(*extension);
+    (void)guest.Free(*device);
+    return X_STATUS_ACCESS_VIOLATION;
+  }
   return X_STATUS_SUCCESS;
+}
+
+void IoDeleteDevice_entry(u32 device) {
+  auto& state = kernel::GetCurrentState();
+  std::lock_guard lock(state.metro_utility_device_mutex);
+  const auto it = state.metro_utility_devices.find(device);
+  if (it == state.metro_utility_devices.end()) return;
+  // Do not trust the guest-writable extension pointer when freeing.
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  (void)guest.Free(it->second);
+  (void)guest.Free(it->first);
+  state.metro_utility_devices.erase(it);
 }
 
 u32 IoDismountVolumeByFileHandle_entry(u32 handle) {
-  REX_KERNEL_STUB("IoDismountVolumeByFileHandle({:#x})", static_cast<u32>(handle));
-  return X_STATUS_SUCCESS;
+  const auto file = kernel::GetCurrent().GetObjectTable().Get(handle);
+  if (!file) return X_STATUS_INVALID_HANDLE;
+  if (file.GetType() != ObjectType::kFile) return X_STATUS_OBJECT_TYPE_MISMATCH;
+  // The host-backed mount is not a console volume object. The SDK does not
+  // yet track exclusive volume ownership or dismount/reopen transitions.
+  REXKRNL_WARN("METRO_DISMOUNT unsupported file handle={:#x}", handle);
+  return X_STATUS_NOT_SUPPORTED;
 }
 
-u32 IoDismountVolumeByName_entry([[maybe_unused]] GuestPtrT<X_ANSI_STRING> name) {
-  REX_KERNEL_STUB("IoDismountVolumeByName");
-  return X_STATUS_SUCCESS;
+u32 IoDismountVolumeByName_entry(GuestPtrT<X_ANSI_STRING> name) {
+  std::string path;
+  if (const auto status = CheckedAnsiPath(name.GetGuestAddress(), path);
+      status != X_STATUS_SUCCESS) return status;
+  if (!IsValidPath(path, PathUse::kExisting)) return X_STATUS_OBJECT_NAME_INVALID;
+  // Do not unmount the host's active resource tree or pretend it happened.
+  auto volume = kernel::GetCurrentState().GetFileSystem()->GetVolume(path);
+  if (!volume) return ToXStatus(volume.error());
+  REXKRNL_WARN("METRO_DISMOUNT unsupported volume={}", path);
+  return X_STATUS_NOT_SUPPORTED;
 }
 
 u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, [[maybe_unused]] MappedVoid device_object,
@@ -779,19 +1023,28 @@ u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, [[maybe_unused]] Mapped
   return X_STATUS_SUCCESS;
 }
 
-u32 StfsCreateDevice_entry([[maybe_unused]] MappedVoid device_object, [[maybe_unused]] u32 flags,
-                           [[maybe_unused]] MappedU32 out_device) {
-  REX_KERNEL_STUB("StfsCreateDevice");
-  return X_STATUS_SUCCESS;
+u32 StfsCreateDevice_entry(u32 request, u32 request_bytes) {
+  // Three original 17559 XAM callers pass the same 88-byte in/out request.
+  // +72 and +76 are outputs consumed immediately after nonnegative status.
+  // Until their exact device-object ownership is reconstructed, do not
+  // return success with untouched outputs or invent a host device pointer.
+  if (!request || request_bytes != 88) return X_STATUS_INVALID_PARAMETER;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  const auto input = memory.GetReadOnlySpan(request, request_bytes);
+  if (!input || !memory.GetWritableSpan(request, request_bytes))
+    return X_STATUS_ACCESS_VIOLATION;
+  // Retail 17559 (800B04EC) checks this selector before querying the
+  // volume for the backing file handle at +24.
+  if (static_cast<unsigned>((*input)[80]) < 5u)
+    return X_STATUS_INVALID_PARAMETER;
+  return X_STATUS_NOT_SUPPORTED;
 }
 
-u32 StfsControlDevice_entry([[maybe_unused]] MappedVoid device_object, u32 ioctl,
-                            [[maybe_unused]] MappedVoid input_buffer,
-                            [[maybe_unused]] u32 input_length,
-                            [[maybe_unused]] MappedVoid output_buffer,
-                            [[maybe_unused]] u32 output_length) {
-  REX_KERNEL_STUB("StfsControlDevice({:#x})", static_cast<u32>(ioctl));
-  return X_STATUS_SUCCESS;
+u32 StfsControlDevice_entry(u32 device_object, u32 ioctl) {
+  // Original command values 0..5 are verified, but their buffer/device
+  // lifetime contracts are incomplete. Do not dereference unknown state.
+  if (!device_object || ioctl > 5) return X_STATUS_INVALID_PARAMETER;
+  return X_STATUS_NOT_SUPPORTED;
 }
 
 }  // namespace rex::kernel::xboxkrnl
@@ -809,6 +1062,7 @@ REX_EXPORT(__imp__NtQueryDirectoryFile, rex::kernel::xboxkrnl::NtQueryDirectoryF
 REX_EXPORT(__imp__NtFlushBuffersFile, rex::kernel::xboxkrnl::NtFlushBuffersFile_entry)
 REX_EXPORT(__imp__NtOpenSymbolicLinkObject, rex::kernel::xboxkrnl::NtOpenSymbolicLinkObject_entry)
 REX_EXPORT(__imp__NtQuerySymbolicLinkObject, rex::kernel::xboxkrnl::NtQuerySymbolicLinkObject_entry)
+REX_EXPORT(__imp__ObTranslateSymbolicLink, rex::kernel::xboxkrnl::ObTranslateSymbolicLink_entry)
 REX_EXPORT(__imp__FscGetCacheElementCount, rex::kernel::xboxkrnl::FscGetCacheElementCount_entry)
 REX_EXPORT(__imp__FscSetCacheElementCount, rex::kernel::xboxkrnl::FscSetCacheElementCount_entry)
 REX_EXPORT(__imp__NtDeviceIoControlFile, rex::kernel::xboxkrnl::NtDeviceIoControlFile_entry)
@@ -830,7 +1084,7 @@ REX_EXPORT_STUB(__imp__IoCallDriver);
 REX_EXPORT_STUB(__imp__IoCheckShareAccess);
 REX_EXPORT_STUB(__imp__IoCompleteRequest);
 REX_EXPORT_STUB(__imp__IoCreateFile);
-REX_EXPORT_STUB(__imp__IoDeleteDevice);
+REX_EXPORT(__imp__IoDeleteDevice, rex::kernel::xboxkrnl::IoDeleteDevice_entry)
 REX_EXPORT_STUB(__imp__IoDismountVolume);
 REX_EXPORT_STUB(__imp__IoFreeIrp);
 REX_EXPORT_STUB(__imp__IoInitializeIrp);

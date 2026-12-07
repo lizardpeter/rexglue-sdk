@@ -40,6 +40,7 @@ Result<std::unique_ptr<Provider>> CreateProvider(const MountEntry& entry) {
     case ProviderType::kDiscImage:
       return ContainerProvider::Create(entry);
     case ProviderType::kNull:
+    case ProviderType::kOfflineEndpoint:
       return NullProvider::Create(entry);
   }
   return Err<std::unique_ptr<Provider>>(BuildError(

@@ -33,6 +33,7 @@ enum class ProviderType : u8 {
   kSTFS,      /**< An STFS or SVOD package file, detected from the header. */
   kDiscImage, /**< A GDFX disc image. */
   kNull,      /**< Answers a fixed list of paths with empty files. */
+  kOfflineEndpoint, /**< Openable device name with no implemented operations. */
 };
 
 enum class MountFlags : u8 {

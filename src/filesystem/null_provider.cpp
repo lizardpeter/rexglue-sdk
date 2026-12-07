@@ -13,6 +13,22 @@ namespace rex::filesystem {
 
 namespace {
 
+class OfflineEndpointStream final : public NodeStream {
+ public:
+  Result<size_t> Read(std::span<u8>, u64) override {
+    return Err<size_t>(BuildError(FileSystemError::kUnsupported, "offline device cannot read"));
+  }
+  Result<size_t> Write(std::span<const u8>, u64) override {
+    return Err<size_t>(BuildError(FileSystemError::kUnsupported, "offline device cannot write"));
+  }
+  Result<void> SetLength(u64) override {
+    return Err(BuildError(FileSystemError::kUnsupported, "offline device cannot resize"));
+  }
+  Result<void> Flush() override {
+    return Err(BuildError(FileSystemError::kUnsupported, "offline device cannot flush"));
+  }
+};
+
 class NullStream final : public NodeStream {
  public:
   explicit NullStream(Access access) : access_(access) {}
@@ -54,6 +70,11 @@ class NullStream final : public NodeStream {
 NullProvider::NullProvider(Key, MountEntry entry) : Provider(std::move(entry)) {}
 
 Result<std::unique_ptr<Provider>> NullProvider::Create(const MountEntry& entry) {
+  if (entry.type == ProviderType::kOfflineEndpoint &&
+      (!entry.source.empty() || !entry.null_paths.empty() || entry.flags != MountFlags::kNone)) {
+    return Err<std::unique_ptr<Provider>>(
+        BuildError(FileSystemError::kInvalidPath, "offline device has no host backing or children"));
+  }
   auto provider = std::make_unique<NullProvider>(Key{}, entry);
   auto root = std::make_unique<NullNode>(*provider, nullptr, std::string());
   for (const std::string& path : entry.null_paths) {
@@ -64,6 +85,7 @@ Result<std::unique_ptr<Provider>> NullProvider::Create(const MountEntry& entry) 
 }
 
 VolumeStat NullProvider::GetVolume() const {
+  if (GetEntry().type == ProviderType::kOfflineEndpoint) return {};
   return {"NullDevice", 0, 40, 0x10, 0x10, 0x80, 0x200};
 }
 
@@ -82,10 +104,14 @@ Node* NullProvider::Resolve(std::string_view path) {
 
 NullNode::NullNode(NullProvider& provider, Node* parent, std::string path)
     : Node(provider, parent, std::move(path)) {
-  info_.attributes = parent ? FileAttributes::kNormal : FileAttributes::kDirectory;
+  info_.attributes = provider.GetEntry().type == ProviderType::kOfflineEndpoint
+      ? FileAttributes::kDevice
+      : parent ? FileAttributes::kNormal : FileAttributes::kDirectory;
 }
 
 Result<std::unique_ptr<NodeStream>> NullNode::Open(Access access) {
+  if (GetProvider().GetEntry().type == ProviderType::kOfflineEndpoint)
+    return std::unique_ptr<NodeStream>(std::make_unique<OfflineEndpointStream>());
   if (IsReadOnly() && (access & (Access::kWriteData | Access::kAppendData)) != Access::kNone) {
     return Err<std::unique_ptr<NodeStream>>(
         BuildError(FileSystemError::kAccessDenied,

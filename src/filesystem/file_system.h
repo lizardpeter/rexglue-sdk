@@ -54,6 +54,7 @@ class FileSystem final : public IFileSystem {
   [[nodiscard]] Result<void> Rename(IFile& file, std::string_view to, bool replace_existing,
                                     IFile* root = nullptr) override;
   [[nodiscard]] Result<VolumeStat> GetVolume(std::string_view path) override;
+  [[nodiscard]] std::optional<std::string> TranslateLink(std::string_view path) const override;
 
  private:
   [[nodiscard]] Result<void> Move(Node& node, std::string_view to, bool replace_existing,
@@ -65,6 +66,7 @@ class FileSystem final : public IFileSystem {
 
   [[nodiscard]] Result<Resolved> ResolveMount(std::string_view path, bool log_missing = true) const;
   [[nodiscard]] Result<Node*> ResolveNode(std::string_view path) const;
+  [[nodiscard]] std::vector<FileStat> ChildMountEntries(Node& directory) const;
   [[nodiscard]] std::unique_lock<std::recursive_mutex> LockMount(std::string_view path) const;
   [[nodiscard]] Result<Node*> CreatePath(Node* root, std::string_view path,
                                          FileAttributes attributes);

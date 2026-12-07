@@ -17,9 +17,21 @@
 #include <rex/logging/log_category.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/platform.h>
+#include <atomic>
+#include <cerrno>
+#include <cstdlib>
+#if REX_PLATFORM_WIN32
+#include <windows.h>
+#include <bcrypt.h>
+#elif REX_PLATFORM_LINUX
+#include <sys/random.h>
+#elif REX_PLATFORM_MAC
+#include <stdlib.h>
+#endif
 #include <rex/ppc/hook.h>
 #include <rex/types.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
 #include <rex/kernel/types/thread.h>
 #include <rex/kernel/types/status.h>
 #include "kernel/argument_check.h"
@@ -731,25 +743,90 @@ u32 XeCryptBnQwBeSigCreate_entry(MappedVoid sig, MappedVoid hash, MappedVoid sal
  * @return 1 when the signature matches, 0 when the key is not 32 quadwords with an exponent of 3
  * or 65537, the public operation fails or the blocks differ.
  */
-u32 XeCryptBnQwBeSigVerify_entry(MappedVoid sig, MappedVoid hash, MappedVoid salt,
-                                 GuestPtrT<XECRYPT_RSA> rsa) {
-  const u32 exponent = rsa->public_exponent;
-  if (rsa->size != kSigDigits || (exponent != 3 && exponent != 0x10001)) {
+u32 XeCryptBnQwBeSigVerify_entry(u32 sig_address, u32 hash_address, u32 salt_address,
+                                 u32 key_address) {
+  // This Xbox signature format is not ordinary RSA or PKCS1. The public
+  // signature is already in the Montgomery representation expected by
+  // the original repeated-square/multiply verification procedure.
+  auto& memory=::rex::kernel::GetCurrent().GetGuestMemory();
+  if (!sig_address || !hash_address || !salt_address || !key_address) return 0;
+  const auto sig=memory.GetReadOnlySpan(sig_address,256);
+  const auto hash=memory.GetReadOnlySpan(hash_address,20);
+  const auto salt=memory.GetReadOnlySpan(salt_address,10);
+  const auto key=memory.GetReadOnlySpan(key_address,272);
+  if (!sig || !hash || !salt || !key) return 0;
+  XECRYPT_RSA header{};
+  std::memcpy(&header,key->data(),sizeof(header));
+  const u32 exponent=header.public_exponent;
+  if (header.size!=kSigDigits || (exponent!=3 && exponent!=0x10001)) return 0;
+  std::array<be_u64,kSigDigits> key_words{},sig_words{},recovered{};
+  std::memcpy(key_words.data(),key->data()+sizeof(header),256);
+  std::memcpy(sig_words.data(),sig->data(),256);
+  const Number modulus=LoadNumber(key_words.data(),kSigDigits);
+  const Number input=LoadNumber(sig_words.data(),kSigDigits);
+  if (!(modulus[0]&1) || !(modulus.back()>>63) || CompareNumbers(input,modulus)>=0)
     return 0;
-  }
-  EXCRYPT_SIG recovered;
-  if (!XeCryptBnQwNeRsaPubCrypt_entry(MappedU64::FromHost(sig.As<be_u64*>()),
-                                      MappedU64::FromHost(reinterpret_cast<be_u64*>(&recovered)),
-                                      rsa)) {
-    return 0;
-  }
+  const Montgomery context(modulus);
+  Number value=input;
+  // For e=2^k+1: k squarings followed by multiplication by the
+  // original encoded signature. Do not convert into or out of this
+  // representation as the ordinary RSA Power() helper does.
+  for (u32 bits=exponent>>1;bits;bits>>=1)
+    value=context.Multiply(value,value);
+  value=context.Multiply(value,input);
+  StoreNumber(value,recovered.data());
   EXCRYPT_SIG expected;
-  ExCryptBnQwBeSigFormat(&expected, hash.As<const u8*>(), salt.As<const u8*>());
-  return std::memcmp(&recovered, &expected, sizeof(expected)) == 0 ? 1 : 0;
+  ExCryptBnQwBeSigFormat(&expected,reinterpret_cast<const u8*>(hash->data()),
+                       reinterpret_cast<const u8*>(salt->data()));
+  return std::memcmp(recovered.data(),&expected,sizeof(expected))==0 ? 1 : 0;
 }
 
-void XeCryptRandom_entry(MappedVoid buf, u32 buf_size) {
-  std::memset(buf, 0xFD, buf_size);
+void XeCryptRandom_entry(u32 address, u32 buf_size) {
+  // Original export is void: zero bytes is a no-op. Never report fake
+  // entropy, silently truncate a request, or substitute deterministic data.
+  if (!buf_size) return;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  auto bytes = memory.GetWritableSpan(address, buf_size);
+  if (!address || !bytes) {
+    REXKRNL_ERROR("XeCryptRandom: invalid guest output extent");
+    std::abort();
+  }
+  auto* output = reinterpret_cast<u8*>(bytes->data());
+  size_t remaining = bytes->size();
+  while (remaining) {
+    const size_t chunk = std::min(remaining, size_t{256 * 1024});
+#if REX_PLATFORM_WIN32
+    if (BCryptGenRandom(nullptr, output, static_cast<ULONG>(chunk),
+                        BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
+      REXKRNL_ERROR("XeCryptRandom: system entropy failure");
+      std::abort();
+    }
+    const size_t done = chunk;
+#elif REX_PLATFORM_LINUX
+    // A large request may be interrupted or only partially completed.
+    // Retry EINTR and continue from the actual number of bytes written.
+    ssize_t count;
+    do { count = getrandom(output, chunk, 0); } while (count < 0 && errno == EINTR);
+    if (count <= 0 || static_cast<size_t>(count) > chunk) {
+      REXKRNL_ERROR("XeCryptRandom: system entropy failure");
+      std::abort();
+    }
+    const size_t done = static_cast<size_t>(count);
+#elif REX_PLATFORM_MAC
+    arc4random_buf(output, chunk);
+    const size_t done = chunk;
+#else
+#error No approved system entropy provider
+#endif
+    output += done;
+    remaining -= done;
+  }
+  if (std::getenv("X360_METRO_GUIDE_TRACE")) {
+    static std::atomic<unsigned> samples{0};
+    const auto count = samples.fetch_add(1, std::memory_order_relaxed) + 1;
+    if (count <= 8 || (count & (count - 1)) == 0)
+      REXKRNL_INFO("METRO_ENTROPY successful_requests={} bytes={}", count, buf_size);
+  }
 }
 
 /** DES state in guest memory, 16 round keys of 8 bytes each. */
@@ -1301,7 +1378,53 @@ REX_EXPORT_STUB(__imp__XeKeysGeneratePrivateKey);
 REX_EXPORT_STUB(__imp__XeKeysGetKeyProperties);
 REX_EXPORT_STUB(__imp__XeKeysSetKey);
 REX_EXPORT_STUB(__imp__XeKeysGenerateRandomKey);
-REX_EXPORT_STUB(__imp__XeKeysGetKey);
+
+namespace {
+// Only the independently authenticated Microsoft PIRS public verification key.
+// No private or per-console keys, no signing operation, no alternate trust root.
+constexpr std::array<u8,0x110> MetroPirsPublicKey{{
+    0x00, 0x00, 0x00, 0x20, 0x00, 0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0xE6, 0x3B, 0x32, 0xB2, 0x8D, 0x9E, 0x9E, 0xE7, 0x9D, 0xFC, 0x5C, 0x72, 0x41, 0x94, 0x58, 0x47,
+    0xDE, 0x0D, 0x18, 0x40, 0x72, 0xD6, 0xE3, 0x46, 0x8E, 0xBA, 0x8E, 0xBC, 0x1A, 0x90, 0xAC, 0x20,
+    0xBA, 0x03, 0x85, 0xB5, 0x1A, 0x3E, 0x25, 0xF9, 0xA6, 0x58, 0xEB, 0xB6, 0xA3, 0xC4, 0xA3, 0xEE,
+    0xB2, 0xB0, 0xAE, 0x97, 0x69, 0xEB, 0xFE, 0x71, 0xFC, 0x02, 0xAB, 0x77, 0xBA, 0xC8, 0xE6, 0x74,
+    0xE6, 0x7C, 0x63, 0x0E, 0xAF, 0x4C, 0xF7, 0xE7, 0x11, 0x4A, 0x80, 0x24, 0x72, 0x05, 0x7A, 0x63,
+    0xD0, 0xF8, 0x91, 0x02, 0xA6, 0xE7, 0x7D, 0x77, 0xC5, 0xA7, 0x9B, 0x08, 0x11, 0x2E, 0xA0, 0x64,
+    0x45, 0x60, 0x46, 0xBC, 0x36, 0xE1, 0x17, 0x71, 0xBE, 0x66, 0x49, 0x2F, 0xAE, 0x20, 0xA4, 0x76,
+    0x9C, 0x27, 0x51, 0xCF, 0x4B, 0x34, 0x7A, 0x35, 0xBC, 0xA4, 0xAA, 0x1C, 0x47, 0x4B, 0xF4, 0x97,
+    0x22, 0x4E, 0x13, 0x24, 0xD3, 0xC1, 0x57, 0xDF, 0x4D, 0x84, 0xB9, 0x18, 0x97, 0x99, 0xAC, 0x00,
+    0xB3, 0x3D, 0x03, 0x25, 0x60, 0xC8, 0x7A, 0x59, 0xFE, 0x48, 0xFF, 0x28, 0x3D, 0x10, 0xBB, 0x9E,
+    0x09, 0x06, 0x2A, 0x61, 0x20, 0x2C, 0xF8, 0x72, 0xEB, 0x87, 0xE6, 0xD1, 0xFB, 0xB3, 0x66, 0xFC,
+    0x4A, 0x02, 0xAE, 0xD4, 0xD8, 0x37, 0xCF, 0xA6, 0x32, 0x25, 0x79, 0x36, 0x0E, 0xF4, 0xED, 0x19,
+    0xA2, 0x10, 0x27, 0x96, 0x2F, 0x9F, 0xA9, 0x3D, 0xA4, 0x37, 0x30, 0x11, 0x51, 0x83, 0xBD, 0xF7,
+    0xC7, 0xE5, 0xCE, 0xAA, 0xEC, 0xDE, 0x48, 0xA0, 0x84, 0xF7, 0xB0, 0xF6, 0x4B, 0x8E, 0xF0, 0x89,
+    0xBD, 0x47, 0x7C, 0x90, 0xDD, 0x88, 0x12, 0x17, 0x40, 0xD2, 0x4E, 0xA6, 0xC6, 0x11, 0x04, 0x1B,
+    0x57, 0xA8, 0x68, 0xB4, 0x61, 0xF4, 0x1B, 0xC6, 0x8B, 0xE8, 0xD9, 0x20, 0xF2, 0x05, 0xE0, 0x70
+}};
+}
+u32 XeKeysGetKey_entry(u32 id, u32 key_address, u32 length_address) {
+  if (id!=0x39u) return X_STATUS_NOT_SUPPORTED;
+  auto& memory=::rex::kernel::GetCurrent().GetGuestMemory();
+  if (!length_address || !memory.GetWritableSpan(length_address,sizeof(be_u32)))
+    return X_STATUS_ACCESS_VIOLATION;
+  const auto length=memory.Load<be_u32>(length_address);
+  if (!length) return X_STATUS_ACCESS_VIOLATION;
+  // The observed original caller supplies exactly 272 bytes. Do not touch
+  // either output on a length mismatch or permit overlapping guest ranges.
+  if (static_cast<u32>(*length)!=MetroPirsPublicKey.size())
+    return X_STATUS_BUFFER_TOO_SMALL;
+  if (!key_address) return X_STATUS_ACCESS_VIOLATION;
+  if (u64{key_address}<u64{length_address}+sizeof(be_u32) &&
+      u64{length_address}<u64{key_address}+MetroPirsPublicKey.size())
+    return X_STATUS_INVALID_PARAMETER;
+  auto target=memory.GetWritableSpan(key_address,MetroPirsPublicKey.size());
+  if (!target) return X_STATUS_ACCESS_VIOLATION;
+  std::memcpy(target->data(),MetroPirsPublicKey.data(),MetroPirsPublicKey.size());
+  // Input length already exactly equals the output length. This does not
+  // assert that any resource signature is valid; retail must verify it.
+  return X_STATUS_SUCCESS;
+}
+
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleID);
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
@@ -1364,6 +1487,8 @@ REX_EXPORT_STUB(__imp__XeCryptEccEcdsaGenerateSignature);
 REX_EXPORT_STUB(__imp__XeCryptEccEcdsaVerifySignature);
 
 }  // namespace rex::kernel::xboxkrnl
+
+REX_EXPORT(__imp__XeKeysGetKey, rex::kernel::xboxkrnl::XeKeysGetKey_entry)
 
 REX_EXPORT(__imp__XeCryptRc4Key, rex::kernel::xboxkrnl::XeCryptRc4Key_entry)
 REX_EXPORT(__imp__XeCryptRc4Ecb, rex::kernel::xboxkrnl::XeCryptRc4Ecb_entry)

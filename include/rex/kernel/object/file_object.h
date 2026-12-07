@@ -21,6 +21,7 @@
 #include <utility>
 #include <vector>
 
+#include <rex/filesystem/file_stat.h>
 #include <rex/platform.h>
 #include <rex/types.h>
 #include <rex/assert.h>
@@ -178,6 +179,16 @@ struct FileObject : IOpenedFile {
   IObjectTable* port_table = nullptr;
   /** Directory listing a find call is walking, null before the first find. */
   PropagateConst<std::unique_ptr<filesystem::IDirectory>> find;
+  std::optional<filesystem::FileStat> pending_directory_entry;
+  struct PendingDeviceNotification {
+    u32 io_status_block;
+    u32 output;
+    u32 apc_routine;
+    u32 apc_context;
+    u32 thread_id;
+  };
+  // Guarded by file_lock. Only the offline device's notification wait uses this queue.
+  std::vector<PendingDeviceNotification> pending_device_notifications;
   bool is_synchronous = false;
   /** The runtime the interface Read and Write run in, set when the table creates the file. */
   TitleRuntime* owner = nullptr;

@@ -21,6 +21,7 @@
 #include <rex/types.h>
 #include <rex/kernel/types/io.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
 #include <rex/kernel/object/io_completion_object.h>
 #include <rex/kernel/object/file_object.h>
 #include <rex/kernel/object/kernel_thread.h>
@@ -73,7 +74,17 @@ u32 NtQueryInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> i
 
   REX_KERNEL_LOOKUP(file, FileObject, file_handle);
 
-  info_ptr.Zero(info_length);
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=info_ptr.GetGuestAddress(), iosb=io_status_block.GetGuestAddress();
+  if (!output || !guest.GetWritableSpan(output,info_length) ||
+      (iosb && !guest.GetWritableSpan(iosb,sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (iosb && u64{output}<u64{iosb}+sizeof(X_IO_STATUS_BLOCK) &&
+      u64{iosb}<u64{output}+info_length)
+    return X_STATUS_INVALID_PARAMETER;
+  // Only the returned structure is owned by this query, not spare bytes
+  // the caller may have reserved after it.
+  info_ptr.Zero(minimum_length);
 
   X_STATUS status = X_STATUS_SUCCESS;
   u32 out_length;
@@ -106,6 +117,25 @@ u32 NtQueryInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> i
       out_length = 0;
       break;
     };
+    case XFileBasicInformation: {
+      file->file->Refresh();
+      const auto entry=file->file->GetInfo();
+      auto info=info_ptr.As<X_FILE_BASIC_INFORMATION*>();
+      info->creation_time=entry.create_time;
+      info->last_access_time=entry.access_time;
+      info->last_write_time=entry.write_time;
+      info->change_time=entry.write_time;
+      info->attributes=std::to_underlying(entry.attributes);
+      out_length=sizeof(*info);
+      break;
+    }
+    case XFileAllocationInformation: {
+      file->file->Refresh();
+      auto info=info_ptr.As<X_FILE_ALLOCATION_INFORMATION*>();
+      info->allocation_size=file->file->GetInfo().allocation_size;
+      out_length=sizeof(*info);
+      break;
+    }
     case XFileNetworkOpenInformation: {
       // The size can change outside NtSetInformationFile, as NtWriteFile can extend the file.
       file->file->Refresh();
@@ -185,10 +215,17 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     return X_STATUS_INFO_LENGTH_MISMATCH;
   }
 
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 input=info_ptr.GetGuestAddress(), iosb=io_status_block.GetGuestAddress();
+  if (!input || !guest.GetReadOnlySpan(input,minimum_length) ||
+      (iosb && !guest.GetWritableSpan(iosb,sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (iosb && u64{input}<u64{iosb}+sizeof(X_IO_STATUS_BLOCK) &&
+      u64{iosb}<u64{input}+minimum_length) return X_STATUS_INVALID_PARAMETER;
   REX_KERNEL_LOOKUP(file, FileObject, file_handle);
 
   X_STATUS result = X_STATUS_SUCCESS;
-  u32 out_length;
+  u32 out_length=0;
 
   switch (info_class) {
     case XFileBasicInformation: {
@@ -209,10 +246,12 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
       if (times.create || times.access || times.write) {
         basic_result &= file->file->SetTimes(times).has_value();
       }
-      basic_result &= file->file
-                          ->SetAttributes(static_cast<filesystem::FileAttributes>(
-                              static_cast<u32>(info->attributes)))
-                          .has_value();
+      // Zero attributes mean leave the existing attributes unchanged.
+      if (info->attributes)
+        basic_result &= file->file
+                            ->SetAttributes(static_cast<filesystem::FileAttributes>(
+                                static_cast<u32>(info->attributes)))
+                            .has_value();
       if (!basic_result) {
         result = X_STATUS_UNSUCCESSFUL;
       }
@@ -231,14 +270,24 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     }
     case XFilePositionInformation: {
       auto info = info_ptr.As<X_FILE_POSITION_INFORMATION*>();
+      if (static_cast<u64>(info->current_byte_offset)>0x7fffffffffffffffull)
+        return X_STATUS_INVALID_PARAMETER;
       file->SetPosition(info->current_byte_offset);
       out_length = sizeof(*info);
       break;
     }
     case XFileRenameInformation: {
       auto info = info_ptr.As<X_FILE_RENAME_INFORMATION*>();
-      auto target_path = kernel::TranslateAnsiPath(kernel::GetCurrentState().GetAddressSpace(),
-                                                   &info->ansi_string);
+      const auto name=guest.Load<X_ANSI_STRING>(input+offsetof(X_FILE_RENAME_INFORMATION,ansi_string));
+      if (!name) return X_STATUS_ACCESS_VIOLATION;
+      const u16 length=name->length;
+      if (!length || length>static_cast<u16>(name->maximum_length))
+        return X_STATUS_OBJECT_NAME_INVALID;
+      if (!name->pointer) return X_STATUS_ACCESS_VIOLATION;
+      auto bytes=guest.GetReadOnlySpan(name->pointer,length);
+      if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+      std::string target_path(reinterpret_cast<const char*>(bytes->data()),bytes->size());
+      if (target_path.find('\0')!=std::string::npos) return X_STATUS_OBJECT_NAME_INVALID;
       if (!IsValidPath(target_path, PathUse::kNewName)) {
         return X_STATUS_OBJECT_NAME_INVALID;
       }
@@ -262,6 +311,8 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     }
     case XFileAllocationInformation: {
       auto info = info_ptr.As<X_FILE_ALLOCATION_INFORMATION*>();
+      if (static_cast<u64>(info->allocation_size)>0x7fffffffffffffffull)
+        return X_STATUS_INVALID_PARAMETER;
       result = file->SetAllocation(info->allocation_size);
       out_length = sizeof(*info);
 
@@ -270,6 +321,8 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     }
     case XFileEndOfFileInformation: {
       auto info = info_ptr.As<X_FILE_END_OF_FILE_INFORMATION*>();
+      if (static_cast<u64>(info->end_of_file)>0x7fffffffffffffffull)
+        return X_STATUS_INVALID_PARAMETER;
       result = file->SetLength(info->end_of_file);
       out_length = sizeof(*info);
 
@@ -291,6 +344,7 @@ u32 NtSetInformationFile_entry(u32 file_handle, GuestPtrT<X_IO_STATUS_BLOCK> io_
     }
     default:
       REXKRNL_WARN("NtSetInformationFile class {} is unsupported", info_class);
+      result = X_STATUS_NOT_SUPPORTED;
       out_length = 0;
       break;
   }
@@ -333,7 +387,16 @@ u32 NtQueryVolumeInformationFile_entry(u32 file_handle,
 
   REX_KERNEL_LOOKUP(file, FileObject, file_handle);
 
-  info_ptr.Zero(info_length);
+  if (HasFlags(file->file->GetInfo().attributes,filesystem::FileAttributes::kDevice))
+    return X_STATUS_NOT_SUPPORTED;
+  auto& guest=kernel::GetCurrent().GetGuestMemory();
+  const u32 output=info_ptr.GetGuestAddress(), iosb=io_status_block.GetGuestAddress();
+  if (!output || !guest.GetWritableSpan(output,info_length) ||
+      (iosb && !guest.GetWritableSpan(iosb,sizeof(X_IO_STATUS_BLOCK))))
+    return X_STATUS_ACCESS_VIOLATION;
+  if (iosb && u64{output}<u64{iosb}+sizeof(X_IO_STATUS_BLOCK) &&
+      u64{iosb}<u64{output}+info_length) return X_STATUS_INVALID_PARAMETER;
+  info_ptr.Zero(minimum_length);
 
   X_STATUS status = X_STATUS_SUCCESS;
   u32 out_length;
