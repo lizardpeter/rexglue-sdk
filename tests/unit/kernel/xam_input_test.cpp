@@ -150,3 +150,527 @@ REX_TEST_CASE("a keystroke query without the gamepad bit still returns a keyboar
   CHECK(user == 0);
   app.Shutdown();
 }
+
+
+// Use the actual guest-thread export wrapper and the SDK's input provider.
+// Tool-mode fixtures load without attaching systems, so explicitly connect the
+// fixture's app provider using the same per-title state field AttachSystems sets.
+#include "kernel_fixture.h"
+#include "kernel/title_state.h"
+#include <rex/kernel/function_dispatcher.h>
+#include <rex/kernel/title_runtime.h>
+#include <rex/kernel/guest_memory.h>
+#include <rex/kernel/types/status.h>
+
+REX_TEST_CASE("metro_input_bridge: unmapped callbacks and unannounced contexts are rejected",
+              "[kernel][input][metro_input_bridge]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& state=StateOf(c.GetRuntime());
+    const u32 data=c.Alloc(16), packet=c.Alloc(4), extra=c.Alloc(4);
+    c.Store32(data,0xdeadbeef);
+    c.Kernel("DrvSetUserBindingCallback",{0xdeadbeec});
+    CHECK(state.hosted_pad_binding_callback.load()==0);
+    CHECK(c.GetRuntime().AnnounceHostedPads()==0);
+    CHECK(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0xc000009d);
+    CHECK(c.Load32(data)==0xdeadbeef);
+    const u32 callback=state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext& ctx,u8*) {ctx.r3.u64=0;},0);
+    REQUIRE(callback!=0);
+    c.Kernel("DrvSetUserBindingCallback",{callback});
+    CHECK(state.hosted_pad_binding_callback.load()==callback);
+    c.Kernel("DrvSetUserBindingCallback",{0});
+    CHECK(state.hosted_pad_binding_callback.load()==0);
+  });
+}
+
+REX_TEST_CASE("metro_input_bridge: statistics failure cannot masquerade as populated output",
+              "[kernel][input][metro_input_bridge]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    const u32 data=c.Alloc(32), extra=c.Alloc(16);
+    for (u32 offset=0;offset<32;offset+=4) c.Store32(data+offset,0xdeadbeef);
+    for (u32 offset=0;offset<16;offset+=4) c.Store32(extra+offset,0xcafebabe);
+    const u32 status=c.Kernel("XInputdGetDeviceStats",{0x10000001,1,data,extra});
+    CHECK(status==0xc000009d);
+    CHECK((status&0x80000000u)!=0);
+    CHECK(c.Kernel("XInputdGetDeviceStats",{0,1,0,0})==0xc000009d);
+    for (u32 offset=0;offset<32;offset+=4) CHECK(c.Load32(data+offset)==0xdeadbeef);
+    for (u32 offset=0;offset<16;offset+=4) CHECK(c.Load32(extra+offset)==0xcafebabe);
+  });
+}
+
+REX_TEST_CASE("metro_input_bridge: connected provider, original callback ABI and guest reads",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  g_fake = {};
+  FakeProvider provider;
+  g_fake[0].devices = {MakePad(1, 0), MakePad(2, 1)};
+  g_fake[0].states[1] = Buttons(rex::hid::kPadDPadRight);
+  g_fake[0].states[2] = Buttons(rex::hid::kPadA);
+  rex::test::KernelFixture fixture({}, {&provider}, {}, {}, "fake_a");
+  auto& input = fixture.GetInput();
+  input.SetInputCaptured(true);
+  auto& title = StateOf(fixture.GetRuntime());
+  title.hosted_pad_input = &input;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& runtime=c.GetRuntime();
+    auto& state=StateOf(runtime);
+    const u32 callback=state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext& ctx,u8* base) {
+        if (ctx.r3.u32 != ctx.r4.u32 || ctx.r5.u32 || ctx.r6.u32 ||
+            ctx.r3.u32<0x10000001 || ctx.r3.u32>0x10000002 || !ctx.r7.u32) {
+          ctx.r3.u64=0xc000000d; return;
+        }
+        base[ctx.r7.u32]=static_cast<u8>(ctx.r3.u32-0x10000001);
+        ctx.r3.u64=0;
+      },0);
+    REQUIRE(callback);
+    c.Kernel("DrvSetUserBindingCallback",{callback});
+    REQUIRE(runtime.AnnounceHostedPads()==2);
+    CHECK(runtime.AnnounceHostedPads()==2);
+    CHECK(state.hosted_pad_port[0].load()==0);
+    CHECK(state.hosted_pad_port[1].load()==1);
+    const u32 data=c.Alloc(12), packet=c.Alloc(4), extra=c.Alloc(4), caps=c.Alloc(20);
+    REQUIRE(c.Kernel("XInputdGetCapabilities",{0x10000001,caps,extra})==0);
+    CHECK(c.Load8(caps)==1);
+    CHECK(c.Load8(caps+1)==1);
+    CHECK(c.Load32(extra)==0);
+    REQUIRE(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0);
+    CHECK(c.Load32(data)==0x00080000);
+    const u32 previous=c.Load32(packet);
+    REQUIRE(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0);
+    CHECK(c.Load32(packet)==previous);
+    REQUIRE(c.Kernel("XInputdReadState",{0x10000002,0,data,0})==0);
+    CHECK(c.Load32(data)==0x10000000);
+    c.Store32(data,0xdeadbeef);
+    CHECK(c.Kernel("XInputdReadState",{0x10000001,data,data,extra})==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Load32(data)==0xdeadbeef);
+    CHECK(c.Kernel("XInputdGetCapabilities",{0x10000001,caps,caps+4})==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("XInputdReadState",{0x10000001,packet,0xfffffffc,extra})==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("XInputdGetDeviceStats",{0x10000001,1,data,extra})==rex::kernel::X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Load32(data)==0xdeadbeef);
+    const u32 key=c.Alloc(8);
+    c.Store64(key,0xdeadbeefcafebabeull);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{0,key})==rex::kernel::X_ERROR_EMPTY);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{1,key})==rex::kernel::X_ERROR_EMPTY);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{3,key})==rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{9,key})==rex::kernel::X_ERROR_INVALID_PARAMETER);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{0,0xfffffffc})==rex::kernel::X_ERROR_INVALID_PARAMETER);
+    CHECK(c.Load32(key)==0xdeadbeef);
+    CHECK(c.Load32(key+4)==0xcafebabe);
+    CHECK(c.Kernel("XInputdReadState",{0x10000003,packet,data,extra})==0xc000009d);
+    g_fake[0].states[1] = Buttons(rex::hid::kPadDPadLeft);
+    REQUIRE(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0);
+    CHECK(c.Load32(data)==0x00040000);
+    CHECK(c.Load32(packet)!=previous);
+    g_fake[0].states[1] = Buttons(0);
+    REQUIRE(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0);
+    CHECK(c.Load32(data)==0);
+    state.ResetHostedPadBindings();
+    CHECK(runtime.AnnounceHostedPads()==0);
+    CHECK(c.Kernel("XInputdReadState",{0x10000001,packet,data,extra})==0xc000009d);
+  });
+}
+
+REX_TEST_CASE("metro_input_bridge: host text events preserve queue on bad guest output",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  g_fake = {};
+  FakeProvider provider;
+  g_fake[0].devices={MakePad(1,0)};
+  g_fake[0].states[1]=Buttons(0);
+  rex::test::KernelFixture fixture({}, {&provider}, {}, {}, "fake_a");
+  auto& input=fixture.GetInput();
+  REQUIRE(input.GetSettings().mnk_passthrough.Set(true));
+  input.SetInputCaptured(true);
+  StateOf(fixture.GetRuntime()).hosted_pad_input=&input;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& state=StateOf(c.GetRuntime());
+    const u32 callback=state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext& ctx,u8* base) {base[ctx.r7.u32]=0; ctx.r3.u64=0;},0);
+    REQUIRE(callback);
+    c.Kernel("DrvSetUserBindingCallback",{callback});
+    REQUIRE(c.GetRuntime().AnnounceHostedPads()==1);
+    const u32 stamp=c.Alloc(16);
+    auto load_stamp=[&] {return (u64{c.Load32(stamp+4)}<<32)|c.Load32(stamp+8);};
+    c.Store32(stamp,0x12345678);c.Store64(stamp+4,0xDEADBEEFCAFEBABEull);
+    c.Store32(stamp+12,0x87654321);
+    REQUIRE(c.Kernel("HidGetLastInputTime",{stamp+4})==0);
+    const auto before=load_stamp();
+    REQUIRE(c.Kernel("XInputdGetLastTextInputTime",{0,stamp+4})==0);
+    const auto text_before=load_stamp();
+    CHECK(c.Kernel("HidGetLastInputTime",{0xfffffffc})==rex::kernel::X_STATUS_ACCESS_VIOLATION);
+    CHECK(c.Kernel("XInputdGetLastTextInputTime",{0,0xfffffffc})==rex::kernel::X_ERROR_INVALID_PARAMETER);
+    CHECK(c.Kernel("XInputdGetLastTextInputTime",{4,stamp+4})==rex::kernel::X_ERROR_INVALID_PARAMETER);
+    CHECK(c.Kernel("XInputdGetLastTextInputTime",{3,stamp+4})==rex::kernel::X_ERROR_DEVICE_NOT_CONNECTED);
+    CHECK(load_stamp()==text_before);
+    rex::InputEvent event{.type=rex::InputEvent::Type::kKeyDown,.key=rex::VirtualKey::kW};
+    state.hosted_pad_input->OnInputEvent(event);
+    REQUIRE(c.Kernel("HidGetLastInputTime",{stamp+4})==0);
+    const auto after=load_stamp();
+    CHECK(after>=before);
+    CHECK(after>0);
+    REQUIRE(c.Kernel("XInputdGetLastTextInputTime",{0,stamp+4})==0);
+    CHECK(load_stamp()>=text_before);
+    CHECK(load_stamp()==after);
+    CHECK(c.Load32(stamp)==0x12345678);
+    CHECK(c.Load32(stamp+12)==0x87654321);
+    state.hosted_pad_input->SetInputCaptured(false);
+    rex::InputEvent blocked{.type=rex::InputEvent::Type::kButtonDown,.button=rex::MouseButton::kLeft};
+    state.hosted_pad_input->OnInputEvent(blocked);
+    REQUIRE(c.Kernel("HidGetLastInputTime",{stamp+4})==0);
+    CHECK(load_stamp()==after);
+    state.hosted_pad_input->SetInputCaptured(true);
+    const u32 out=c.Alloc(8);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{0,0xfffffffc})==rex::kernel::X_ERROR_INVALID_PARAMETER);
+    REQUIRE(c.Kernel("XInputdReadTextKeystroke",{0,out})==0);
+    CHECK((c.Load32(out)>>16)!=0);
+    CHECK(c.Load8(out+6)==0);
+    CHECK((c.Load32(out+4)>>16 & 1)!=0);
+    CHECK(c.Kernel("XInputdReadTextKeystroke",{0,out})==rex::kernel::X_ERROR_EMPTY);
+    state.ResetHostedPadBindings();
+  });
+}
+
+
+#include <rex/xam/input.h>
+#include <atomic>
+
+REX_TEST_CASE("metro_input_bridge: guest callback binding, packet transitions and isolated ports",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  g_fake = {};
+  g_fake[0].devices = {MakePad(1, 0), MakePad(2, 1)};
+  g_fake[0].states[1] = Buttons(rex::hid::kPadDPadRight);
+  g_fake[0].states[2] = Buttons(rex::hid::kPadB);
+  g_fake[0].states[1].left_trigger = 231;
+  g_fake[0].states[1].thumb_lx = -2345;
+  FakeProvider provider;
+  rex::test::KernelFixture fixture({}, {&provider}, {}, {}, "fake_a");
+  fixture.RunOnGuestThread([&](rex::test::Caller& c) {
+    auto& state = StateOf(c.GetRuntime());
+    state.hosted_pad_input = &fixture.GetInput();
+    auto& memory = c.GetRuntime().GetGuestMemory();
+    static std::atomic<unsigned> callbacks{0};
+    callbacks.store(0);
+    const u32 callback = state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext& ctx, u8* base) {
+        // Test callback only. Mirror the retail callback ABI, not its implementation.
+        const u32 context = ctx.r4.u32;
+        if (ctx.r3.u32 != context || context < 0x10000001 ||
+            context > 0x10000004 || ctx.r5.u32 != 0 || ctx.r6.u32 != 0 ||
+            !ctx.r7.u32) {
+          ctx.r3.u64 = 0xc000000d;
+          return;
+        }
+        base[ctx.r7.u32] = static_cast<u8>(context - 0x10000001);
+        ++callbacks;
+        ctx.r3.u64 = 0;
+      }, 0);
+    REQUIRE(callback != 0);
+    c.Kernel("DrvSetUserBindingCallback", {callback});
+    REQUIRE(c.GetRuntime().AnnounceHostedPads() == 2);
+    CHECK(callbacks.load() == 2);
+    CHECK(state.hosted_pad_port[0].load() == 0);
+    CHECK(state.hosted_pad_port[1].load() == 1);
+    CHECK(c.GetRuntime().AnnounceHostedPads() == 2);
+    CHECK(callbacks.load() == 2);
+    const u32 data = c.Alloc(24), packet = c.Alloc(4), extra = c.Alloc(4);
+    auto read = [&](u32 context) {
+      return c.Kernel("XInputdReadState", {context, packet, data, extra});
+    };
+    REQUIRE(read(0x10000001) == 0);
+    const auto first = memory.Load<rex::xam::X_INPUT_GAMEPAD>(data);
+    REQUIRE(first);
+    CHECK(first->buttons == rex::hid::kPadDPadRight);
+    CHECK(first->left_trigger == 231);
+    CHECK(first->thumb_lx == -2345);
+    CHECK(c.Load32(extra) == 0);
+    const auto packet0 = c.Load32(packet);
+    REQUIRE(read(0x10000001) == 0);
+    CHECK(c.Load32(packet) == packet0);
+    g_fake[0].states[1] = Buttons(rex::hid::kPadDPadLeft);
+    REQUIRE(read(0x10000001) == 0);
+    CHECK(c.Load32(packet) == packet0 + 1);
+    CHECK(c.Load8(data) == 0);
+    CHECK(c.Load8(data+1) == rex::hid::kPadDPadLeft);
+    REQUIRE(read(0x10000002) == 0);
+    CHECK(c.Load8(data) == 0x20);
+    CHECK(c.Load8(data+1) == 0);
+    REQUIRE(c.Kernel("XInputdGetCapabilities", {0x10000002, data, extra}) == 0);
+    const auto caps = memory.Load<rex::xam::X_INPUT_CAPABILITIES>(data);
+    REQUIRE(caps);
+    CHECK(caps->type == 1);
+    CHECK(caps->sub_type == 1);
+    CHECK(caps->gamepad.buttons == 0xfbff);
+    c.Store32(data, 0xdeadbeef);
+    c.Store32(packet, 0x11223344);
+    c.Store32(extra, 0x55667788);
+    CHECK(c.Kernel("XInputdReadState", {0x10000001, packet, data, data+4}) == 0xc0000005);
+    CHECK(c.Load32(data) == 0xdeadbeef);
+    CHECK(c.Load32(packet) == 0x11223344);
+    CHECK(c.Load32(extra) == 0x55667788);
+    CHECK(read(0x10000003) == 0xc000009d);
+    CHECK(c.Load32(data) == 0xdeadbeef);
+    g_fake[0].devices.pop_back();
+    g_fake[0].states.erase(2);
+    ++g_fake[0].revision;
+    CHECK(read(0x10000002) == 0xc000009d);
+    CHECK(c.Load32(data) == 0xdeadbeef);
+    REQUIRE(read(0x10000001) == 0);
+    CHECK(c.Load8(data+1) == rex::hid::kPadDPadLeft);
+    state.ResetHostedPadBindings();
+  });
+  g_fake = {};
+}
+
+
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/types/thread.h>
+#include <chrono>
+#include <thread>
+namespace {
+std::atomic<u32> metro_guide_calls{0},metro_guide_context{0},metro_guide_bad{0};
+void MetroGuideCallback(PPCContext& ctx,u8*) {
+  auto* thread=rex::kernel::KernelThread::GetCallingThread();
+  auto* body=thread?thread->GetGuestObject<rex::kernel::X_KTHREAD>():nullptr;
+  if (!body || body->process_type!=rex::kernel::kXProcTypeSystem ||
+      ctx.r4.u32!=0 || ctx.r5.u32!=0) ++metro_guide_bad;
+  metro_guide_context.store(ctx.r3.u32);
+  metro_guide_calls.fetch_add(1,std::memory_order_release);
+}
+}
+
+REX_TEST_CASE("metro_input_bridge: Guide edges reach registered system callback exactly once",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  g_fake={};
+  FakeProvider provider;
+  g_fake[0].devices={MakePad(1,0),MakePad(2,1)};
+  g_fake[0].states[1]=Buttons(0);
+  g_fake[0].states[2]=Buttons(0);
+  rex::test::KernelFixture fixture({}, {&provider}, {}, {}, "fake_a");
+  REQUIRE(fixture.GetInput().GetSettings().guide_button.Set(true));
+  fixture.GetInput().SetInputCaptured(true);
+  StateOf(fixture.GetRuntime()).hosted_pad_input=&fixture.GetInput();
+  metro_guide_calls=0;metro_guide_context=0;metro_guide_bad=0;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& runtime=c.GetRuntime();
+    auto& state=StateOf(runtime);
+    auto* dispatcher=state.GetFunctionDispatcher();
+    const u32 binding=dispatcher->AllocateThunk(
+      +[](PPCContext& ctx,u8* base) {
+        base[ctx.r7.u32]=static_cast<u8>(ctx.r3.u32-0x10000001);
+        ctx.r3.u64=0;
+      },0);
+    const u32 callback=dispatcher->AllocateThunk(&MetroGuideCallback,0);
+    REQUIRE(binding);REQUIRE(callback);
+    c.Kernel("DrvSetUserBindingCallback",{binding});
+    REQUIRE(runtime.AnnounceHostedPads()==2);
+    const u32 data=c.Alloc(16),packet=c.Alloc(4),extra=c.Alloc(4);
+    auto read=[&](u32 user) {
+      REQUIRE(c.Kernel("XInputdReadState",{0x10000001u+user,packet,data,extra})==0);
+    };
+    auto await=[&](u32 count) {
+      const auto until=std::chrono::steady_clock::now()+std::chrono::seconds(3);
+      while (state.hosted_sysreq_delivered.load()<count && std::chrono::steady_clock::now()<until)
+        std::this_thread::sleep_for(std::chrono::milliseconds(2));
+      return state.hosted_sysreq_delivered.load()==count;
+    };
+    read(0);read(1);
+    c.Kernel("DrvSetSysReqCallback",{0xdeadbeec});
+    CHECK(static_cast<u32>(state.hosted_sysreq_registration.load())==0);
+    c.Kernel("DrvSetSysReqCallback",{callback});
+    REQUIRE(static_cast<u32>(state.hosted_sysreq_registration.load())==callback);
+    g_fake[0].states[1]=Buttons(0x0400);
+    read(0);
+    CHECK(c.Load32(data)==0x04000000);
+    REQUIRE(await(1));
+    CHECK(metro_guide_context.load()==0x10000001);
+    for(unsigned i=0;i<16;++i)read(0);
+    CHECK(metro_guide_calls.load()==1);
+    g_fake[0].states[1]=Buttons(0x0408); // unrelated change while held
+    read(0);
+    CHECK(metro_guide_calls.load()==1);
+    g_fake[0].states[2]=Buttons(0x0400);
+    read(1);
+    REQUIRE(await(2));
+    CHECK(metro_guide_context.load()==0x10000002);
+    g_fake[0].states[1]=Buttons(0);read(0);
+    g_fake[0].states[1]=Buttons(0x0400);read(0);
+    REQUIRE(await(3));
+    CHECK(metro_guide_context.load()==0x10000001);
+    c.Kernel("DrvSetSysReqCallback",{0});
+    CHECK(static_cast<u32>(state.hosted_sysreq_registration.load())==0);
+    g_fake[0].states[1]=Buttons(0);read(0);
+    g_fake[0].states[1]=Buttons(0x0400);read(0);
+    CHECK(metro_guide_calls.load()==3);
+    c.Kernel("DrvSetSysReqCallback",{callback});
+    read(0); // never replay the old held press after re-registration
+    CHECK(metro_guide_calls.load()==3);
+    g_fake[0].states[1]=Buttons(0);read(0);
+    g_fake[0].states[1]=Buttons(0x0400);read(0);
+    REQUIRE(await(4));
+    CHECK(metro_guide_bad.load()==0);
+    CHECK(metro_guide_calls.load()==4);
+    state.ResetHostedPadBindings();
+    CHECK(static_cast<u32>(state.hosted_sysreq_registration.load())==0);
+  });
+  g_fake={};
+}
+
+
+// Content storage registration has no synthetic producer. A callback must
+// remain uncalled until a real supported provider can publish its ABI.
+REX_TEST_CASE("metro_input_bridge: storage callback registration belongs to title lifetime",
+              "[kernel][input][metro_input_bridge]") {
+  rex::test::KernelFixture fixture;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    auto& state=StateOf(c.GetRuntime());
+    static std::atomic<u32> invocations{0};
+    invocations=0;
+    const u32 callback=state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext&,u8*) { ++invocations; },0);
+    REQUIRE(callback);
+    CHECK(state.hosted_content_storage_callback.load()==0);
+    CHECK(c.Kernel("DrvSetContentStorageCallback",{callback})==0);
+    CHECK(state.hosted_content_storage_callback.load()==callback);
+    CHECK(c.Kernel("DrvSetContentStorageCallback",{0xdeadbeec})==
+          rex::kernel::X_STATUS_INVALID_PARAMETER);
+    CHECK(state.hosted_content_storage_callback.load()==callback);
+    CHECK(invocations.load()==0);
+    CHECK(c.Kernel("DrvSetContentStorageCallback",{0})==0);
+    CHECK(state.hosted_content_storage_callback.load()==0);
+    CHECK(c.Kernel("DrvSetContentStorageCallback",{callback})==0);
+    state.ResetHostedPadBindings();
+    CHECK(state.hosted_content_storage_callback.load()==0);
+    CHECK(invocations.load()==0);
+  });
+}
+
+REX_TEST_CASE("metro_input_bridge: real controller transitions update HID but not text activity",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  g_fake={};
+  FakeProvider provider;
+  g_fake[0].devices={MakePad(1,0)};
+  g_fake[0].states[1]=Buttons(0);
+  rex::test::KernelFixture fixture({}, {&provider}, {}, {}, "fake_a");
+  auto& input=fixture.GetInput();
+  input.SetInputCaptured(true);
+  StateOf(fixture.GetRuntime()).hosted_pad_input=&input;
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    using namespace rex::kernel;
+    auto& state=StateOf(c.GetRuntime());
+    const u32 binding=state.GetFunctionDispatcher()->AllocateThunk(
+      +[](PPCContext& ctx,u8* base){base[ctx.r7.u32]=0;ctx.r3.u64=0;},0);
+    REQUIRE(binding);
+    c.Kernel("DrvSetUserBindingCallback",{binding});
+    REQUIRE(c.GetRuntime().AnnounceHostedPads()==1);
+    const u32 data=c.Alloc(16),packet=c.Alloc(4),stamp=c.Alloc(8);
+    auto read=[&] { REQUIRE(c.Kernel("XInputdReadState",{0x10000001,packet,data,0})==0); };
+    auto hid=[&] {
+      REQUIRE(c.Kernel("HidGetLastInputTime",{stamp})==0);
+      return (u64{c.Load32(stamp)}<<32)|c.Load32(stamp+4);
+    };
+    auto text=[&] {
+      REQUIRE(c.Kernel("XInputdGetLastTextInputTime",{0,stamp})==0);
+      return (u64{c.Load32(stamp)}<<32)|c.Load32(stamp+4);
+    };
+    read();
+    const auto baseline=hid(),text_before=text();
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    g_fake[0].states[1]=Buttons(rex::hid::kPadDPadRight);
+    read();
+    const auto pressed=hid();
+    CHECK(pressed>baseline);
+    CHECK(text()==text_before);
+    std::this_thread::sleep_for(std::chrono::milliseconds(2));
+    for(unsigned i=0;i<8;++i)read();
+    CHECK(hid()==pressed);
+    g_fake[0].states[1]=Buttons(0);
+    read();
+    CHECK(hid()>pressed);
+    CHECK(text()==text_before);
+    state.ResetHostedPadBindings();
+  });
+  g_fake={};
+}
+
+#include "hid/input_internal.h"
+REX_TEST_CASE("metro_input_bridge: keystroke release and new presses take precedence over repeats",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::hid;
+  detail::KeystrokeSynth synth;
+  PadState pad{};
+  pad.buttons=kPadA;
+  auto key=synth.Next(pad,100);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadA));
+  CHECK(key->flags==rex::hid::detail::kKeystrokeKeyDown);
+  CHECK_FALSE(synth.Next(pad,499));
+  key=synth.Next(pad,500);
+  REQUIRE(key);CHECK(key->flags==(rex::hid::detail::kKeystrokeKeyDown|rex::hid::detail::kKeystrokeRepeat));
+  pad.buttons=0; // A released after the next repeat became due.
+  key=synth.Next(pad,1000);
+  REQUIRE(key);CHECK(key->flags==rex::hid::detail::kKeystrokeKeyUp);
+  CHECK_FALSE(synth.Next(pad,1100));
+  pad.buttons=kPadA;
+  REQUIRE(synth.Next(pad,1200));
+  pad.buttons=kPadA|kPadB;
+  key=synth.Next(pad,1800);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadB));
+  CHECK(key->flags==rex::hid::detail::kKeystrokeKeyDown);
+  pad.buttons=kPadB; // unrelated release does not cancel B's repeat.
+  key=synth.Next(pad,2200);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadA));
+  CHECK(key->flags==rex::hid::detail::kKeystrokeKeyUp);
+  key=synth.Next(pad,2201);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadB));
+  CHECK(key->flags==(rex::hid::detail::kKeystrokeKeyDown|rex::hid::detail::kKeystrokeRepeat));
+}
+REX_TEST_CASE("metro_input_bridge: keystroke repeat timing survives guest clock rollover",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::hid;
+  detail::KeystrokeSynth synth;
+  PadState pad{};pad.buttons=kPadA;
+  constexpr u32 start=0xffffff00u;
+  REQUIRE(synth.Next(pad,start));
+  CHECK_FALSE(synth.Next(pad,start+399u));
+  auto key=synth.Next(pad,start+400u);
+  REQUIRE(key);CHECK(key->flags==(rex::hid::detail::kKeystrokeKeyDown|rex::hid::detail::kKeystrokeRepeat));
+  CHECK_FALSE(synth.Next(pad,start+499u));
+  key=synth.Next(pad,start+500u);
+  REQUIRE(key);CHECK(key->flags==(rex::hid::detail::kKeystrokeKeyDown|rex::hid::detail::kKeystrokeRepeat));
+  pad.buttons=0;
+  key=synth.Next(pad,start+900u);
+  REQUIRE(key);CHECK(key->flags==rex::hid::detail::kKeystrokeKeyUp);
+  CHECK_FALSE(synth.Next(pad,start+1000u));
+}
+REX_TEST_CASE("metro_input_bridge: reconnecting a controller starts a fresh keystroke state",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  using namespace rex::hid;
+  Run("fake_a",[](IInputSystem& input) {
+    g_fake[0].devices={MakePad(2,1)};
+    g_fake[0].states[2]=Buttons(kPadA);
+    auto stroke=input.GetKeystroke(1,KeystrokeSource::kPad);
+    REQUIRE(stroke);CHECK(stroke->flags==rex::hid::detail::kKeystrokeKeyDown);
+    const auto before=input.GetState(1);
+    REQUIRE(before);
+    g_fake[0].devices.clear();
+    g_fake[0].states.clear();
+    ++g_fake[0].revision;
+    CHECK_FALSE(input.GetState(1));
+    CHECK_FALSE(input.GetLastTextActivity100ns(1));
+    CHECK_FALSE(input.GetKeystroke(1,KeystrokeSource::kPad));
+    g_fake[0].devices={MakePad(2,1)};
+    g_fake[0].states[2]=Buttons(kPadA);
+    ++g_fake[0].revision;
+    stroke=input.GetKeystroke(1,KeystrokeSource::kPad);
+    REQUIRE(stroke);CHECK(stroke->flags==rex::hid::detail::kKeystrokeKeyDown);
+    CHECK(stroke->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadA));
+    const auto after=input.GetState(1);
+    REQUIRE(after);CHECK(after->packet>=before->packet);
+  });
+}

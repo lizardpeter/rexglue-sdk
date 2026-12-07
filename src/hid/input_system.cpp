@@ -79,6 +79,25 @@ struct InputSystem::State {
   std::array<rex::hid::PadState, detail::kMaxUsers> last_state{};
   std::array<u64, detail::kMaxUsers> last_signature{};
   std::atomic<i32> ui_blocks{0};
+  std::atomic<u64> last_hid_activity{0};
+  std::atomic<u64> last_text_activity{0};
+  std::array<rex::hid::PadState,detail::kMaxUsers> last_physical_state{};
+
+  static u64 GuestActivityTime() {
+    const u64 ticks=Clock::QueryGuestTickCount(),frequency=Clock::GetGuestTickFrequency();
+    return frequency?ticks/frequency*10000000+ticks%frequency*10000000/frequency:0;
+  }
+  static void PublishActivity(std::atomic<u64>& target,u64 stamp) {
+    u64 previous=target.load(std::memory_order_relaxed);
+    while (previous<stamp &&
+           !target.compare_exchange_weak(previous,stamp,std::memory_order_release,
+                                         std::memory_order_relaxed)) {}
+  }
+  static bool SamePadState(const rex::hid::PadState& a,const rex::hid::PadState& b) {
+    return a.buttons==b.buttons && a.left_trigger==b.left_trigger &&
+        a.right_trigger==b.right_trigger && a.thumb_lx==b.thumb_lx &&
+        a.thumb_ly==b.thumb_ly && a.thumb_rx==b.thumb_rx && a.thumb_ry==b.thumb_ry;
+  }
 
   std::atomic<bool> focused{true};
   std::atomic<bool> captured{true};
@@ -187,7 +206,9 @@ void InputSystem::State::UpdateConnectionsLocked(std::vector<ConnectionEvent>& e
       REXHID_INFO("New controller connected to user {}.", user);
     } else {
       REXHID_INFO("Controller disconnected from user {}.", user);
-      consumed[user] = 0;
+      consumed[user]=0;
+      synth[user]={};
+      last_physical_state[user]={};
     }
     events.push_back({user, now});
   }
@@ -208,10 +229,15 @@ bool InputSystem::State::ChooseDeviceLocked(u32 user, detail::DeviceKey& out) co
 }
 
 Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
-  if (user >= detail::kMaxUsers || users[user].empty()) {
+  if (user>=detail::kMaxUsers)
+    return std::unexpected(NotFound("no pad is assigned to the user"));
+  if (users[user].empty()) {
+    last_physical_state[user]={};
     return std::unexpected(NotFound("no pad is assigned to the user"));
   }
   rex::hid::PadState merged;
+  rex::hid::PadState physical{};
+  bool has_physical=false;
   bool any = false;
   for (const detail::DeviceKey& key : users[user]) {
     auto state = sources[key.source]->GetDeviceState(key.id);
@@ -221,6 +247,11 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
     if (key.source == keyboard_mouse_source && !IsActive()) {
       *state = rex::hid::PadState{};
     }
+    if (key.source!=keyboard_mouse_source && key.source!=idle_source) {
+      if (!has_physical) physical=*state;
+      else detail::MergeInto(physical,*state);
+      has_physical=true;
+    }
     active.Observe(user, key, *state);
     if (!any) {
       merged = *state;
@@ -228,6 +259,21 @@ Result<rex::hid::PadState> InputSystem::State::ReadRawLocked(u32 user) {
     } else {
       detail::MergeInto(merged, *state);
     }
+  }
+  // Use the same deadzones and Guide setting as the guest-facing
+  // pad state. Neutral disconnects and analog noise in deadzones do not
+  // count as user activity. Polling an unchanged held state does not
+  // reset the original idle timer.
+  if (has_physical) {
+    if (!owner.GetSettings().guide_button.Get())
+      physical.buttons=static_cast<u16>(physical.buttons&~rex::hid::kPadGuide);
+    detail::ApplyDeadzones(physical,owner.GetSettings().left_stick_deadzone.Get(),
+                          owner.GetSettings().right_stick_deadzone.Get());
+    if (!SamePadState(physical,last_physical_state[user]) && ui_blocks.load()==0)
+      PublishActivity(last_hid_activity,GuestActivityTime());
+    last_physical_state[user]=physical;
+  } else {
+    last_physical_state[user]={};
   }
   if (!any) {
     return std::unexpected(NotFound("no device answers for the user"));
@@ -355,6 +401,9 @@ Result<void> InputSystem::Start(std::span<rex::hid::IInputDriver* const> selecte
   state.idle_source = static_cast<u32>(state.sources.size());
   state.sources.push_back(&state.idle);
   state.stale = true;
+  state.last_hid_activity.store(0,std::memory_order_relaxed);
+  state.last_text_activity.store(0,std::memory_order_relaxed);
+  state.last_physical_state={};
   state.started = true;
   return {};
 }
@@ -366,8 +415,18 @@ void InputSystem::Stop() {
   state.devices.clear();
   state.users = {};
   state.revisions.clear();
-  state.connected = {};
+  state.connected={};
+  state.synth={};
+  state.consumed={};
+  state.active={};
+  state.last_state={};
+  state.last_signature={};
+  // Retain packet serial numbers across restarts; the next successful
+  // read observes a new signature and advances instead of going backwards.
+  state.last_physical_state={};
   state.started = false;
+  state.last_hid_activity.store(0,std::memory_order_relaxed);
+  state.last_text_activity.store(0,std::memory_order_relaxed);
 }
 
 Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
@@ -651,9 +710,45 @@ void InputSystem::OnInputEvent(InputEvent& event) {
     case Type::kKeyChar:
       break;
   }
+  // The original idle code compares both results with KeQueryInterruptTime.
+  // Count actual captured window input, not focus/resize or synthetic polling.
+  const bool key=event.type==Type::kKeyDown || event.type==Type::kKeyChar;
+  const bool mouse=event.type==Type::kButtonDown ||
+       (event.type==Type::kMotion && (forwarded.dx!=0 || forwarded.dy!=0)) ||
+       (event.type==Type::kWheel && event.scroll_y!=0);
+  if(state.IsActive() && state.ui_blocks.load(std::memory_order_relaxed)==0 && (key || mouse)) {
+    const u64 time=State::GuestActivityTime();
+    State::PublishActivity(state.last_hid_activity,time);
+    if(key && settings_.mnk_passthrough.Get())
+      State::PublishActivity(state.last_text_activity,time);
+  }
   state.keyboard_mouse->OnEvent(forwarded);
 }
 
+Result<u64> InputSystem::GetLastHidActivity100ns() const {
+  State& state=*state_;
+  std::lock_guard lock(state.mutex);
+  if(!state.started)return std::unexpected(NotFound("input not started"));
+  return state.last_hid_activity.load(std::memory_order_acquire);
+}
+Result<u64> InputSystem::GetLastTextActivity100ns(u32 user) {
+  State& state=*state_;
+  std::vector<ConnectionEvent> events;
+  Result<u64> result=std::unexpected(NotFound("input not started or invalid user"));
+  {
+    std::lock_guard lock(state.mutex);
+    if(state.started && user<detail::kMaxUsers) {
+      state.RefreshDevicesLocked(events);
+      const bool keyboard=std::ranges::any_of(state.users[user],[&](const detail::DeviceKey& key) {
+        return key.source==state.keyboard_mouse_source;
+      });
+      if (!state.users[user].empty())
+        result=keyboard?state.last_text_activity.load(std::memory_order_acquire):u64{0};
+    }
+  }
+  state.Fire(events);
+  return result;
+}
 void InputSystem::SetInputCaptured(bool captured) {
   state_->captured.store(captured, std::memory_order_relaxed);
 }

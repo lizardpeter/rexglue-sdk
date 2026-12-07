@@ -251,6 +251,15 @@ REX_DECLARE_INTERFACE(IInputSystem, 2)
    * @return The text ParseInputSource reads back, or empty when the source names nothing.
    */
   [[nodiscard]] virtual std::string InputSourceToString(const InputSource& source) const = 0;
+  // Native hosted input timestamps, in the guest interrupt clock domain.
+  // Providers without this capability must not claim a populated timestamp.
+  [[nodiscard]] virtual Result<u64> GetLastHidActivity100ns() const {
+    return std::unexpected(Error(ErrorCategory::kNotFound,"HID activity unavailable"));
+  }
+  [[nodiscard]] virtual Result<u64> GetLastTextActivity100ns(u32) {
+    return std::unexpected(Error(ErrorCategory::kNotFound,"text activity unavailable"));
+  }
+
 };
 
 }  // namespace rex::hid

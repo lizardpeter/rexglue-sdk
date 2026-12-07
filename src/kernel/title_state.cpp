@@ -271,6 +271,7 @@ Result<void> TitleState::AttachSystems(gpu::IGraphicsControl* graphics, rex::ui:
 
   xam_->SetTitleLanguage(user_language_);
   xam_->AttachSystems(ui_, input, video_mode_);
+  hosted_pad_input = input;
 
   if (!audio) {
     REXAPU_INFO("no audio system is attached, the title gets no audio clients");
@@ -419,6 +420,7 @@ void TitleState::DetachSystems() {
   if (xam_) {
     xam_->DetachSystems();
   }
+  ResetHostedPadBindings();
   attached_ = false;
 }
 

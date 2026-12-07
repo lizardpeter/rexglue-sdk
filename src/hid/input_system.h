@@ -65,6 +65,9 @@ class InputSystem final : public rex::hid::IInputSystem {
   [[nodiscard]] std::string VirtualKeyToString(VirtualKey key) const override;
   [[nodiscard]] Result<InputSource> ParseInputSource(std::string_view text) const override;
   [[nodiscard]] std::string InputSourceToString(const InputSource& source) const override;
+  [[nodiscard]] Result<u64> GetLastHidActivity100ns() const override;
+  [[nodiscard]] Result<u64> GetLastTextActivity100ns(u32 user) override;
+
 
   void OnInputEvent(InputEvent& event) override;
   void SetInputCaptured(bool captured) override;

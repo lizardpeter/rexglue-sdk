@@ -159,6 +159,9 @@ class REX_KERNEL_API TitleRuntime final : public rex::NonCopyable {
 
   GuestMemory& GetGuestMemory() const;
 
+  /** Announces connected hosted pads to a registered guest binding callback. Guest thread only. */
+  u32 AnnounceHostedPads();
+
   kernel::IModuleRegistry& GetModuleRegistry();
 
   rex::xam::IContentManager& GetContentManager();

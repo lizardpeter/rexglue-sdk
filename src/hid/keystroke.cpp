@@ -105,18 +105,8 @@ rex::hid::PadKeystroke MakeKeystroke(VirtualKey key, u16 flags) {
 Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& state, u32 now_ms) {
   const u64 current = static_cast<u64>(state.buttons) | AnalogToKeyfield(state);
 
-  if (repeat_ == Repeat::kWaiting && repeat_time_ + kRepeatDelayMs < now_ms) {
-    repeat_ = Repeat::kRepeating;
-  }
-  if (repeat_ == Repeat::kRepeating && repeat_time_ + kRepeatRateMs < now_ms) {
-    repeat_time_ = now_ms;
-    return MakeKeystroke(kKeyForBit[repeat_index_], kKeystrokeKeyDown | kKeystrokeRepeat);
-  }
-
+  // Process physical transitions before emitting synthetic repeats.
   const u64 changed = current ^ held_;
-  if (changed == 0) {
-    return Err<rex::hid::PadKeystroke>(ErrorCategory::kNotFound, "no keystroke is waiting");
-  }
 
   for (bool clear_pass : {true, false}) {
     for (u32 i = 0; i < kKeyForBit.size(); ++i) {
@@ -127,7 +117,7 @@ Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& st
       const bool pressed = (current & bit) != 0;
       if (clear_pass && !pressed) {
         held_ &= ~bit;
-        repeat_ = Repeat::kIdle;
+        if (repeat_index_==i) repeat_=Repeat::kIdle;
         return MakeKeystroke(kKeyForBit[i], kKeystrokeKeyUp);
       }
       if (!clear_pass && pressed) {
@@ -137,6 +127,17 @@ Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& st
         repeat_time_ = now_ms;
         return MakeKeystroke(kKeyForBit[i], kKeystrokeKeyDown);
       }
+    }
+  }
+  // Only a currently held key may repeat. Unsigned elapsed subtraction
+  // preserves the interval across a 32-bit millisecond clock rollover.
+  if (repeat_!=Repeat::kIdle && (current&(u64{1}<<repeat_index_))) {
+    const u32 elapsed=now_ms-repeat_time_;
+    const u32 interval=repeat_==Repeat::kWaiting?kRepeatDelayMs:kRepeatRateMs;
+    if (elapsed>=interval) {
+      repeat_=Repeat::kRepeating;
+      repeat_time_=now_ms;
+      return MakeKeystroke(kKeyForBit[repeat_index_],kKeystrokeKeyDown|kKeystrokeRepeat);
     }
   }
   return Err<rex::hid::PadKeystroke>(ErrorCategory::kNotFound, "no keystroke is waiting");

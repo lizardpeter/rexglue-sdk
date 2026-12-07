@@ -26,6 +26,9 @@
 
 namespace rex {
 class IModule;
+namespace hid {
+class IInputSystem;
+}
 namespace apu {
 class IAudioSystem;
 }  // namespace apu
@@ -136,12 +139,13 @@ class KernelFixture {
    */
   explicit KernelFixture(const std::function<void(const std::filesystem::path&)>& populate = {},
                          std::vector<IModule*> providers = {}, std::string audio_driver = {},
-                         std::string ui_driver = {});
+                         std::string ui_driver = {}, std::string input_driver = {});
   ~KernelFixture();
 
   rex::kernel::TitleRuntime& GetRuntime();
 
   rex::apu::IAudioSystem& GetAudio();
+  rex::hid::IInputSystem& GetInput();
 
   rex::ui::IUISystem& GetUI();
   ui::IUIControl* GetUIControl();

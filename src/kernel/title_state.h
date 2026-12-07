@@ -369,6 +369,31 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   kernel::shim::GuestHeap heap;
   std::atomic<u32> fiber_count{0}; /**< Fibers created, for unique IDs. */
   std::atomic<u32> audio_submit_logs{0};
+  // Device context ownership belongs to the attached title, not the host process.
+  rex::hid::IInputSystem* hosted_pad_input = nullptr;
+  std::atomic<u32> hosted_pad_binding_callback{0};
+  // 0=unannounced, 1=inside binding callback, 2=bound.
+  std::array<std::atomic<u8>, rex::hid::IInputSystem::kMaxUsers> hosted_pad_state{};
+  std::array<std::atomic<u8>, rex::hid::IInputSystem::kMaxUsers> hosted_pad_port{};
+  std::array<std::atomic<u16>, rex::hid::IInputSystem::kMaxUsers> hosted_pad_buttons{};
+  void ResetHostedPadBindings() {
+    hosted_pad_input = nullptr;
+    hosted_pad_binding_callback.store(0);
+    hosted_sysreq_registration.fetch_add(1ull<<32);
+    hosted_sysreq_registration.fetch_and(0xffffffff00000000ull);
+    for (auto& sample : hosted_sysreq_samples) sample.store(0);
+    hosted_sysreq_delivered.store(0);
+    hosted_content_storage_callback.store(0);
+    for (auto& slot : hosted_pad_state) slot.store(0);
+    for (auto& slot : hosted_pad_port) slot.store(0xff);
+    for (auto& buttons : hosted_pad_buttons) buttons.store(0);
+  }
+
+  std::atomic<u64> hosted_sysreq_registration{0};
+  std::atomic<u32> hosted_content_storage_callback{0};
+  std::array<std::atomic<u64>, rex::hid::IInputSystem::kMaxUsers> hosted_sysreq_samples{};
+  std::atomic<u32> hosted_sysreq_delivered{0};
+
 
   [[nodiscard]] Result<void> AttachSystems(gpu::IGraphicsControl* graphics, rex::ui::IUISystem* ui,
                                            ui::IUIControl* ui_control,
