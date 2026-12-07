@@ -150,6 +150,25 @@ X_HANDLE CreateXboxkrnlModule(TitleRuntime& runtime) {
   module.SetVariable(0x02DB,
                      kernel_globals + offsetof(KernelGuestGlobals, UsbdBootEnumerationDoneEvent));
 
+  // No physical storage error or USB driver request is pending at hosted
+  // startup. Back the two imports with real unsignaled dispatcher objects.
+  // The object table resolves the waitable event lazily from this header.
+  for (const u16 ordinal : {u16{0x02DC}, u16{0x02F1}}) {
+    const u32 address = mem->SystemHeapAlloc(sizeof(X_DISPATCH_HEADER));
+    if (!address) {
+      REXSYS_ERROR("Failed to allocate hosted kernel event {:04X}", ordinal);
+      return 0;
+    }
+    auto* header = mem->TranslateVirtual<X_DISPATCH_HEADER*>(address);
+    std::memset(header, 0, sizeof(*header));
+    header->type = 0;
+    header->size = sizeof(X_DISPATCH_HEADER) / sizeof(u32);
+    header->signal_state = 0;
+    header->wait_list_flink = address + offsetof(X_DISPATCH_HEADER, wait_list_flink);
+    header->wait_list_blink = header->wait_list_flink;
+    module.SetVariable(ordinal, address);
+  }
+
   return handle;
 }
 

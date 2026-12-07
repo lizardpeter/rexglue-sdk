@@ -382,6 +382,13 @@ Result<InputSystem::PadReading> InputSystem::GetState(u32 user) {
     }
   }
   state.Fire(events);
+  if (result && user == 0) {
+    static std::atomic<u16> previous{0};
+    const u16 buttons = result->state.buttons;
+    if (previous.exchange(buttons, std::memory_order_relaxed) != buttons) {
+      REXHID_INFO("METRO_PAD user=0 buttons=0x{:04X}", buttons);
+    }
+  }
   return result;
 }
 

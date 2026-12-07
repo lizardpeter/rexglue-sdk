@@ -77,9 +77,23 @@
  * REX_STUB(ExampleFunction);
  * @endcode
  */
+// Bounded, observational Metro stub trace. No register changes.
+#define REX_METRO_TRACE_STUB(subroutine)                                           \
+  do {                                                                            \
+    const ::rex::u32 metro_lr = static_cast<::rex::u32>(ctx.lr);                     \
+    if ((metro_lr >= 0x815F0000u && metro_lr < 0x81C00000u) ||                       \
+        (metro_lr >= 0x92000000u && metro_lr < 0x93028000u)) {                        \
+      static ::std::atomic_uint metro_count{0};                                     \
+      if (metro_count.fetch_add(1, ::std::memory_order_relaxed) < 4)                 \
+        REXCPU_WARN("METRO_STUB name={} lr=0x{:08X} r3=0x{:08X} r4=0x{:08X} r5=0x{:08X} r6=0x{:08X}", \
+                    #subroutine, metro_lr, ctx.r3.u32, ctx.r4.u32, ctx.r5.u32, ctx.r6.u32); \
+    }                                                                             \
+  } while (0)
+
 #define REX_STUB(subroutine)                                                         \
   extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                          \
     static constinit ::std::atomic_flag rex_stub_seen_;                              \
+    REX_METRO_TRACE_STUB(subroutine); \
     ::rex::log::detail::WriteStub(::rex::log::cpu, rex_stub_seen_, #subroutine, {}); \
   }
 
@@ -96,6 +110,7 @@
 #define REX_STUB_LOG(subroutine, msg)                                                 \
   extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                           \
     static constinit ::std::atomic_flag rex_stub_seen_;                               \
+    REX_METRO_TRACE_STUB(subroutine); \
     ::rex::log::detail::WriteStub(::rex::log::cpu, rex_stub_seen_, #subroutine, msg); \
   }
 
@@ -112,6 +127,7 @@
 #define REX_STUB_RETURN(subroutine, value)                                           \
   extern "C" REX_DETAIL_ENTRY_EXPORT REX_FUNC(subroutine) {                          \
     static constinit ::std::atomic_flag rex_stub_seen_;                              \
+    REX_METRO_TRACE_STUB(subroutine); \
     const auto rex_stub_value_ = (value);                                            \
     ::rex::log::detail::WriteStub(                                                   \
         ::rex::log::cpu, rex_stub_seen_, #subroutine,                                \

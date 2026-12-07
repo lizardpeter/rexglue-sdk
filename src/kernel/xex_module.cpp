@@ -282,8 +282,49 @@ bool XEXModule::LoadContinue() {
     section.address += base_address_;
   }
 
-  for (const auto& library : image_->GetImports()) {
-    SetupLibraryImports(library.name, library);
+  // Merge identical library identities before any import relocation.
+  // Retail Metro splits one XAM library over two raw header records.
+  if (base_address_ == 0x92000000 || base_address_ == 0x815F0000) {
+    std::vector<filesystem::XEXImportLibrary> merged;
+    for (const auto& library : image_->GetImports()) {
+      auto found = std::ranges::find_if(merged, [&](const auto& entry) {
+        return entry.name == library.name;
+      });
+      if (found == merged.end()) {
+        merged.push_back(library);
+      } else {
+        if (found->id != library.id || found->version.value != library.version.value ||
+            found->min_version.value != library.min_version.value) {
+          REXSYS_FAIL(false, "Conflicting repeated XEX import library {}", library.name);
+        }
+        found->records.insert(found->records.end(), library.records.begin(), library.records.end());
+      }
+    }
+    const u64 image_limit = u64{base_address_} + GetImageSize();
+    std::unordered_map<u32, bool> addresses;
+    for (const auto& library : merged) {
+      std::unordered_map<u32, bool> records;
+      for (const u32 address : library.records) {
+        if (address < base_address_ || u64{address} + 4 > image_limit || (address & 3) ||
+            !addresses.emplace(address, true).second) {
+          REXSYS_FAIL(false, "Invalid or duplicate original import address {:08X}", address);
+        }
+        const u32 word = *GetAddressSpace()->TranslateVirtual<be_u32*>(address);
+        const u32 kind = word >> 24;
+        const u32 ordinal = word & 0xFFFF;
+        if (kind > 1 || !records.emplace((kind << 16) | ordinal, true).second) {
+          REXSYS_FAIL(false, "Conflicting import kind/ordinal {}:{:04X}", library.name, ordinal);
+        }
+      }
+    }
+    REXSYS_INFO("METRO_IMPORT_MERGE raw={} merged={}", image_->GetImports().size(), merged.size());
+    for (const auto& library : merged) {
+      if (!SetupLibraryImports(library.name, library)) return false;
+    }
+  } else {
+    for (const auto& library : image_->GetImports()) {
+      if (!SetupLibraryImports(library.name, library)) return false;
+    }
   }
 
   u32 page = 0;
@@ -439,6 +480,8 @@ void XEXModule::PopulateBinaryData() {
   }
   for (const auto& lib : import_libs_) {
     for (const auto& import : lib.imports) {
+      // A value-only import has no executable symbol.
+      if (!import.thunk_address) continue;
       BinarySymbol sym;
       sym.name = std::format("{}@{}", lib.name, import.ordinal);
       sym.address = import.thunk_address;
