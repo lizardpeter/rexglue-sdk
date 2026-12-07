@@ -701,6 +701,16 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
     partition->start_offset = 0;
     partition->length = cache_size;
     information = sizeof(X_DISK_CACHE_PARTITION);
+  } else if (io_control_code == 0x4D028) {
+    // IDE pass-through is not available on the hosted filesystem. Never
+    // forward guest ATA commands to a physical host drive or claim success.
+    // This is an immediate error, not a queued completion: leave the
+    // output buffer, IO status block and event untouched.
+    const auto opened_file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(handle);
+    if (!opened_file) return X_STATUS_INVALID_HANDLE;
+    REXKRNL_WARN("Hosted IDE pass-through unsupported: path={} input_bytes={} output_bytes={}",
+                 opened_file->GetAbsolutePath(), input_buffer_len, output_buffer_len);
+    return X_STATUS_NOT_SUPPORTED;
   } else {
     REX_KERNEL_STUB("NtDeviceIoControlFile(0x{:X})", static_cast<u32>(io_control_code));
     REX_ASSERT_ALWAYS();
