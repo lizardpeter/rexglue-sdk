@@ -60,6 +60,15 @@ ContainerProvider::ContainerProvider(Key, MountEntry entry, Container container)
 
 Result<std::unique_ptr<Provider>> ContainerProvider::Create(const MountEntry& entry) {
   REX_TRY(Container container, Container::Open(entry.source));
+  return CreateParsed(entry, std::move(container));
+}
+
+Result<std::unique_ptr<Provider>> ContainerProvider::CreateSTFS(const MountEntry& entry, IFile& source) {
+  REX_TRY(Container container, Container::OpenSTFS(source));
+  return CreateParsed(entry, std::move(container));
+}
+
+Result<std::unique_ptr<Provider>> ContainerProvider::CreateParsed(const MountEntry& entry, Container container) {
   if (!TypeMatches(entry.type, container.GetType())) {
     return Err<std::unique_ptr<Provider>>(
         BuildError(FileSystemError::kCorrupt,
@@ -102,7 +111,7 @@ VolumeStat ContainerProvider::GetVolume() const {
     const u32 total_blocks = memory::load<be_u32>(&descriptor.total_block_count);
     const u32 free_blocks = memory::load<be_u32>(&descriptor.free_block_count);
     total_units = total_blocks;
-    if (!descriptor.flags.bits.read_only_format) {
+    if (!container_.IsOpenFileSnapshot() && !descriptor.flags.bits.read_only_format) {
       available_units = kSTFSMaxBlocks - (total_blocks - free_blocks);
     }
   } else {

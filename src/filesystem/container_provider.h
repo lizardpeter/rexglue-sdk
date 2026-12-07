@@ -38,6 +38,7 @@ class ContainerProvider final : public Provider {
    *         match the entry type.
    */
   [[nodiscard]] static Result<std::unique_ptr<Provider>> Create(const MountEntry& entry);
+  [[nodiscard]] static Result<std::unique_ptr<Provider>> CreateSTFS(const MountEntry& entry, IFile& source);
 
   /** Returns the volume information, named STFS for a package and GDFX for a disc image. */
   [[nodiscard]] VolumeStat GetVolume() const override;
@@ -45,6 +46,7 @@ class ContainerProvider final : public Provider {
   [[nodiscard]] const Container& GetContainer() const { return container_; }
 
  private:
+  [[nodiscard]] static Result<std::unique_ptr<Provider>> CreateParsed(const MountEntry& entry, Container container);
   void Build(Node& parent, const ContainerNode& source);
 
   Container container_;

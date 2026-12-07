@@ -32,6 +32,7 @@ namespace rex::filesystem {
 class FileSystem final : public IFileSystem {
  public:
   [[nodiscard]] Result<void> Mount(const MountEntry& entry) override;
+  [[nodiscard]] Result<void> MountStfsFile(std::string_view path, IFile& source) override;
   [[nodiscard]] Result<void> Unmount(std::string_view path) override;
   [[nodiscard]] std::vector<MountEntry> GetMounts() const override;
   [[nodiscard]] Result<void> Link(std::string_view link, std::string_view target) override;

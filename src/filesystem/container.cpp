@@ -10,6 +10,7 @@
 
 #include <rex/logging/log_category.h>
 #include <rex/filesystem/file_system_error.h>
+#include <rex/filesystem/file.h>
 #include <rex/filesystem/file_stat.h>
 #include <rex/memory/virtual_memory.h>
 #include <rex/platform/file.h>
@@ -160,6 +161,60 @@ Result<Container> Container::Open(const std::filesystem::path& path) {
   return container;
 }
 
+Result<Container> Container::OpenSTFS(IFile& source) {
+  constexpr u64 kMaximumSnapshotBytes = 64ull * 1024 * 1024;
+  constexpr size_t kReadChunk = 64 * 1024;
+  source.Refresh();
+  const auto info = source.GetInfo();
+  if (HasFlags(info.attributes, FileAttributes::kDirectory)) {
+    return Err<Container>(BuildError(FileSystemError::kIsDirectory, "STFS source is a directory"));
+  }
+  if (!HasFlags(source.GetAccess(), Access::kReadData)) {
+    return Err<Container>(BuildError(FileSystemError::kAccessDenied, "STFS source is not readable"));
+  }
+  if (info.size < sizeof(XContentPackageHeader)) {
+    return Err<Container>(BuildError(FileSystemError::kCorrupt, "STFS source header is truncated"));
+  }
+  if (info.size > kMaximumSnapshotBytes) {
+    return Err<Container>(BuildError(FileSystemError::kUnsupported, "STFS source exceeds snapshot limit"));
+  }
+  Container container;
+  container.snapshot_.resize(static_cast<size_t>(info.size));
+  for (size_t offset = 0; offset < container.snapshot_.size();) {
+    auto chunk = std::span(container.snapshot_).subspan(
+        offset, std::min(kReadChunk, container.snapshot_.size() - offset));
+    auto read = source.Read(chunk, offset);
+    if (!read) {
+      return Err<Container>(read.error());
+    }
+    if (*read != chunk.size()) {
+      return Err<Container>(BuildError(FileSystemError::kCorrupt, "STFS source returned a short read"));
+    }
+    offset += *read;
+  }
+  source.Refresh();
+  const auto after=source.GetInfo();
+  if (after.size!=info.size || after.write_time!=info.write_time) {
+    return Err<Container>(BuildError(FileSystemError::kCorrupt, "STFS source changed while reading"));
+  }
+  REX_TRY(XContentPackageHeader header, ReadSTFSHeader(container.snapshot_));
+  if (memory::load<BE<XContentVolumeType>>(&header.metadata.volume_type) != XContentVolumeType::kSTFS) {
+    return Err<Container>(BuildError(FileSystemError::kUnsupported, "open-file mount supports STFS only"));
+  }
+  container.header_ = std::make_unique<XContentPackageHeader>(header);
+  container.total_size_ = container.snapshot_.size();
+  container.nodes_.emplace_back().info.attributes = FileAttributes::kDirectory;
+  REX_TRY_VOID(detail::ParseSTFS(*container.header_, container.snapshot_, container.nodes_, true));
+  return container;
+}
+
+std::span<const u8> Container::FileBytes(size_t index) const {
+  if (!snapshot_.empty()) {
+    return index == 0 ? std::span<const u8>(snapshot_) : std::span<const u8>{};
+  }
+  return index < files_.size() ? BytesOf(*files_[index]) : std::span<const u8>{};
+}
+
 const ContainerNode* Container::Find(std::string_view path) const {
   const ContainerNode* node = &nodes_.front();
   size_t start = 0;
@@ -218,7 +273,7 @@ Result<size_t> Container::Read(const ContainerNode& node, u64 offset, std::span<
     }
     const u64 skip = offset > source ? offset - source : 0;
     const u64 length = std::min(extent.length - skip, remaining);
-    const std::span<const u8> file = BytesOf(*files_[extent.file]);
+    const std::span<const u8> file = FileBytes(extent.file);
     const u64 start = extent.offset + skip;
     if (!detail::IsInBounds(file, start, length)) {
       REXFS_WARN("container read of '{}' stops at the end of the data file", node.info.name);
@@ -237,7 +292,7 @@ std::span<const u8> Container::View(const ContainerNode& node) const {
     return {};
   }
   const ContainerExtent& extent = node.extents.front();
-  const std::span<const u8> file = BytesOf(*files_[extent.file]);
+  const std::span<const u8> file = FileBytes(extent.file);
   if (!detail::IsInBounds(file, extent.offset, node.info.size)) {
     return {};
   }

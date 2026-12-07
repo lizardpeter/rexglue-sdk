@@ -17,6 +17,8 @@
 #include <format>
 #include <string>
 #include <unordered_map>
+#include <unordered_set>
+#include <rex/string/text.h>
 
 #include <rex/chrono.h>
 #include <rex/logging/log_category.h>
@@ -153,13 +155,37 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
 }  // namespace
 
 [[nodiscard]] Result<void> ParseSTFS(const XContentPackageHeader& header, std::span<const u8> file,
-                                     std::vector<ContainerNode>& nodes) {
+                                     std::vector<ContainerNode>& nodes, bool strict_snapshot) {
   STFSReader reader(header, file);
   const auto& descriptor = header.metadata.volume_descriptor.stfs;
   const u32 table_blocks = descriptor.file_table_block_count;
   u32 table_block = descriptor.GetFileTableBlockNumber();
+  // Imported snapshots must not publish incomplete or cyclic trees. Bound
+  // work by the physical snapshot size, not untrusted directory lengths.
+  const u64 header_bytes=static_cast<u64>(header.header.header_size);
+  const u64 max_blocks=file.size()/kSTFSBlockSize;
+  std::unordered_set<u32> used_blocks;
+  std::vector<u16> snapshot_parents{kRootDirectoryIndex};
+  // Use the same ASCII case-insensitive key as the mounted namespace.
+  using NameKey=string::StringKeyIgnoreCase;
+  std::unordered_map<u32,std::unordered_set<NameKey,NameKey::Hash>> sibling_names;
+  const u32 total_blocks=descriptor.total_block_count;
+  const u32 free_blocks=descriptor.free_block_count;
+  if (strict_snapshot && (!descriptor.IsValid() ||
+      header_bytes<sizeof(XContentPackageHeader) || header_bytes>file.size() ||
+      !total_blocks || total_blocks>kSTFSMaxBlocks || total_blocks>max_blocks ||
+      free_blocks>total_blocks || !table_blocks || table_blocks>total_blocks))
+    return Err(Corrupt("invalid STFS snapshot header or directory extent"));
+  auto claim_block=[&](u32 block,u64 length) {
+    return block<total_blocks && used_blocks.size()<max_blocks &&
+           IsInBounds(file,reader.BlockToOffset(block),length) &&
+           used_blocks.insert(block).second;
+  };
+  std::unordered_map<u32,u32> snapshot_slots;
   u32 tables_read = 0;
   for (u32 n = 0; n < table_blocks; ++n) {
+    if (strict_snapshot && !claim_block(table_block,kSTFSBlockSize))
+      return Err(Corrupt("invalid or repeated STFS directory block"));
     const u64 table_offset = reader.BlockToOffset(table_block);
     auto directory = ReadAt<STFSDirectoryBlock>(file, table_offset);
     if (!directory) {
@@ -169,13 +195,16 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
     ++tables_read;
     for (u32 m = 0; m < kEntriesPerDirectoryBlock; ++m) {
       const STFSDirectoryEntry& entry = directory->entries[m];
-      if (entry.name[0] == 0) {
+      if (strict_snapshot) {
+        // The length field, not stale name bytes, marks a vacant slot.
+        if (!entry.flags.name_length) continue;
+      } else if (!entry.name[0]) {
         break;
       }
       const u16 directory_index = entry.directory_index;
       u32 parent = 0;
-      if (directory_index != kRootDirectoryIndex) {
-        parent = static_cast<u32>(directory_index) + 1;
+      if (!strict_snapshot && directory_index!=kRootDirectoryIndex) {
+        parent=static_cast<u32>(directory_index)+1;
         if (parent >= nodes.size()) {
           return Err(Corrupt(std::format("STFS entry names parent {} of {} entries",
                                          directory_index, nodes.size() - 1)));
@@ -184,6 +213,17 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
       ContainerNode node;
       node.info.name.assign(entry.name,
                             std::min<size_t>(entry.flags.name_length & 0x3F, sizeof(entry.name)));
+      if (strict_snapshot) {
+        // Reject unsafe names and non-directory parents before building the
+        // provider tree. Bound recursion for imported untrusted packages.
+        const auto& name=node.info.name;
+        if (name.empty() || name=="." || name==".." ||
+            name.find_first_of("\\\\/:")!=std::string::npos ||
+            name.find('\0')!=std::string::npos ||
+            (entry.flags.name_length & 0x3f)>sizeof(entry.name))
+          return Err(Corrupt("invalid STFS snapshot entry"));
+        snapshot_parents.push_back(directory_index);
+      }
       node.parent = parent;
       node.info.size = entry.length;
       node.info.allocation_size =
@@ -197,9 +237,18 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
         node.info.attributes = FileAttributes::kNormal | FileAttributes::kReadOnly;
         u32 block = entry.GetStartBlockNumber();
         u64 remaining = entry.length;
+        if (strict_snapshot) {
+          const u64 required=(remaining+kSTFSBlockSize-1)/kSTFSBlockSize;
+          if (required>entry.GetValidDataBlocks() ||
+              entry.GetValidDataBlocks()>entry.GetAllocatedDataBlocks() ||
+              entry.GetAllocatedDataBlocks()>total_blocks)
+            return Err(Corrupt("invalid STFS snapshot file block counts"));
+        }
         u32 blocks = 0;
         while (remaining && block != kEndOfChain) {
           const u64 length = std::min(static_cast<u64>(kSTFSBlockSize), remaining);
+          if (strict_snapshot && !claim_block(block,length))
+            return Err(Corrupt("invalid or repeated STFS file block"));
           AppendExtent(node, reader.BlockToOffset(block), length);
           ++blocks;
           remaining -= length;
@@ -211,6 +260,7 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
           block = hash->GetLevel0NextBlock();
         }
         if (remaining) {
+          if (strict_snapshot)return Err(Corrupt("incomplete STFS file chain"));
           REXFS_WARN("STFS file {} holds {} of {} bytes", node.info.name,
                      static_cast<u64>(entry.length) - remaining, static_cast<u32>(entry.length));
         }
@@ -220,8 +270,14 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
         }
       }
       const auto index = static_cast<u32>(nodes.size());
+      if (strict_snapshot) {
+        const u32 slot=n*kEntriesPerDirectoryBlock+m;
+        // 0xFFFF is reserved for root in the 16-bit parent field.
+        if (slot>=kRootDirectoryIndex || !snapshot_slots.emplace(slot,index).second)
+          return Err(Corrupt("STFS snapshot directory slot exceeds addressable range"));
+      }
       nodes.push_back(std::move(node));
-      nodes[parent].children.push_back(index);
+      if (!strict_snapshot) nodes[parent].children.push_back(index);
     }
     const STFSHashEntry* hash = reader.GetBlockHash(table_block);
     if (!hash) {
@@ -233,7 +289,49 @@ void AppendExtent(ContainerNode& node, u64 offset, u64 length) {
     }
   }
   if (tables_read != table_blocks) {
+    if (strict_snapshot)return Err(Corrupt("incomplete STFS directory chain"));
     REXFS_WARN("STFS read {} directory blocks, the header lists {}", tables_read, table_blocks);
+  }
+  if (strict_snapshot) {
+    // Resolve physical slots only after all directory records are parsed.
+    // Forward parent references are valid; missing slots, files as parents,
+    // self-references and cycles must fail before publishing a provider.
+    if (snapshot_parents.size()!=nodes.size())
+      return Err(Corrupt("STFS snapshot parent census differs"));
+    for (u32 i=1;i<nodes.size();++i) {
+      const auto slot=snapshot_parents[i];
+      u32 parent=0;
+      if (slot!=kRootDirectoryIndex) {
+        const auto found=snapshot_slots.find(slot);
+        if (found==snapshot_slots.end())
+          return Err(Corrupt("STFS snapshot parent slot is absent"));
+        parent=found->second;
+      }
+      if (parent==i || !HasFlags(nodes[parent].info.attributes,FileAttributes::kDirectory))
+        return Err(Corrupt("invalid STFS snapshot parent"));
+      nodes[i].parent=parent;
+      if (!sibling_names[parent].insert(NameKey::Create(nodes[i].info.name)).second)
+        return Err(Corrupt("duplicate STFS snapshot sibling name"));
+    }
+    constexpr unsigned kUnknown=129,kVisiting=130,kMaxDepth=128;
+    std::vector<unsigned> depths(nodes.size(),kUnknown);
+    depths[0]=0;
+    std::vector<u32> chain;
+    for (u32 i=1;i<nodes.size();++i) {
+      chain.clear();
+      u32 cursor=i;
+      while (depths[cursor]==kUnknown) {
+        if (chain.size()>=kMaxDepth) return Err(Corrupt("STFS snapshot nesting too deep"));
+        chain.push_back(cursor);
+        depths[cursor]=kVisiting;
+        cursor=nodes[cursor].parent;
+      }
+      if (depths[cursor]==kVisiting || depths[cursor]+chain.size()>kMaxDepth)
+        return Err(Corrupt("STFS snapshot parent cycle or excessive nesting"));
+      unsigned depth=depths[cursor];
+      for (auto it=chain.rbegin();it!=chain.rend();++it) depths[*it]=++depth;
+    }
+    for (u32 i=1;i<nodes.size();++i) nodes[nodes[i].parent].children.push_back(i);
   }
   return Ok();
 }

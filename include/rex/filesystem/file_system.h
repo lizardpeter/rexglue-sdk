@@ -46,6 +46,9 @@ class IFileSystem : public NonCopyable {
    */
   [[nodiscard]] virtual Result<void> Mount(const MountEntry& entry) = 0;
 
+  /** Mount a read-only STFS snapshot from an existing guest file, never a host path. */
+  [[nodiscard]] virtual Result<void> MountStfsFile(std::string_view path, IFile& source) = 0;
+
   /**
    * Removes the mount with exactly this path. Its open files must be closed first.
    *

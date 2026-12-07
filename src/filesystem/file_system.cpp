@@ -18,6 +18,7 @@
 #include <rex/string/path.h>
 
 #include "filesystem/node_file.h"
+#include "filesystem/container_provider.h"
 
 namespace rex::filesystem {
 
@@ -317,6 +318,39 @@ Result<void> FileSystem::Mount(const MountEntry& entry) {
   REX_TRY(std::unique_ptr<Provider> provider, CreateProvider(entry));
   providers_.push_back(std::move(provider));
   REXFS_DEBUG("mounted '{}' at '{}'", string::PathToUTF8(entry.source), entry.path);
+  return Ok();
+}
+
+Result<void> FileSystem::MountStfsFile(std::string_view path, IFile& source) {
+  // The caller chooses one canonical device name. Refuse aliases, nested
+  // mount points, malformed paths and any shadowing of the active namespace.
+  constexpr std::string_view prefix = "\\Device\\";
+  if (!string::utf8_starts_with_case(path, prefix) || path.size() <= prefix.size() ||
+      path.size() > 128 ||
+      path.substr(prefix.size()).find_first_not_of(
+          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string_view::npos) {
+    return Err(BuildError(FileSystemError::kInvalidPath, "invalid STFS device name"));
+  }
+  const std::string name(path);
+  auto occupied = [&] {
+    auto intersects = [&](std::string_view other) {
+      return StartsWithComponents(name,other) || StartsWithComponents(other,name);
+    };
+    return std::ranges::any_of(providers_,[&](const auto& p){return intersects(p->GetMountPath());}) ||
+        std::ranges::any_of(links_,[&](const auto& link){return intersects(link.first);});
+  };
+  {
+    std::lock_guard lock(mutex_);
+    if (occupied()) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
+  }
+  // Copy and parse the bounded snapshot without blocking unrelated mounts
+  // or I/O for the duration of the host reads.
+  REX_TRY(std::unique_ptr<Provider> provider, ContainerProvider::CreateSTFS(
+      {name, ProviderType::kSTFS, {}, MountFlags::kNone, {}}, source));
+  std::lock_guard lock(mutex_);
+  if (occupied()) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
+  providers_.push_back(std::move(provider));
+  REXFS_DEBUG("mounted STFS open-file snapshot at '{}'", name);
   return Ok();
 }
 

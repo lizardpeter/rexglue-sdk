@@ -57,7 +57,7 @@ inline rex::Error Corrupt(std::string message) {
  * @return kCorrupt when a table, a chain or an index is out of range.
  */
 [[nodiscard]] Result<void> ParseSTFS(const XContentPackageHeader& header, std::span<const u8> file,
-                                     std::vector<ContainerNode>& nodes);
+                                     std::vector<ContainerNode>& nodes, bool strict_snapshot = false);
 
 /**
  * Parses an SVOD package into nodes. nodes holds the root on entry.
