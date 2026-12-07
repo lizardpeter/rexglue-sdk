@@ -119,6 +119,7 @@ add_executable(
   filesystem/overwrite_test.cpp
   filesystem/providers_test.cpp
   filesystem/rename_test.cpp
+  filesystem/stfs_volume_test.cpp
   filesystem/wildcard_test.cpp
   app/app_test.cpp
   base/fat_timestamp_test.cpp

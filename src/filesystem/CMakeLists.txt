@@ -11,6 +11,7 @@ add_library(
   null_provider.cpp
   provider.cpp
   stfs.cpp
+  stfs_volume.cpp
   svod.cpp
   wildcard.cpp
   xdbf.cpp

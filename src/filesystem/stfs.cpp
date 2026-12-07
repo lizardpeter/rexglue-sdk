@@ -11,6 +11,7 @@
  */
 
 #include "container_parse.h"
+#include "stfs_layout.h"
 
 #include <algorithm>
 #include <array>
@@ -36,25 +37,13 @@ constexpr u16 kRootDirectoryIndex = 0xFFFF;
 class STFSReader {
  public:
   STFSReader(const XContentPackageHeader& header, std::span<const u8> file)
-      : header_(header), file_(file) {
-    const auto& descriptor = header_.metadata.volume_descriptor.stfs;
-    blocks_per_hash_table_ = descriptor.flags.bits.read_only_format ? 1 : 2;
-    block_step_[0] = kSTFSBlocksPerHashLevel[0] + blocks_per_hash_table_;
-    block_step_[1] =
-        kSTFSBlocksPerHashLevel[1] + ((kSTFSBlocksPerHashLevel[0] + 1) * blocks_per_hash_table_);
-  }
+      : header_(header),
+        file_(file),
+        layout_(static_cast<u64>(header.header.header_size),
+                header.metadata.volume_descriptor.stfs.flags.bits.read_only_format) {}
 
   [[nodiscard]] u64 BlockToOffset(u64 block_index) const {
-    u64 base = kSTFSBlocksPerHashLevel[0];
-    u64 block = block_index;
-    for (u32 level = 0; level < 3; ++level) {
-      block += ((block_index + base) / base) * blocks_per_hash_table_;
-      if (block_index < base) {
-        break;
-      }
-      base *= kSTFSBlocksPerHashLevel[0];
-    }
-    return DataStart() + (block << 12);
+    return layout_.BlockToOffset(block_index);
   }
 
   [[nodiscard]] const STFSHashEntry* GetBlockHash(u32 block_index) {
@@ -95,34 +84,8 @@ class STFSReader {
   }
 
  private:
-  [[nodiscard]] u64 DataStart() const {
-    return RoundUpNonZero(static_cast<u64>(header_.header.header_size),
-                          static_cast<u64>(kSTFSBlockSize));
-  }
-
-  [[nodiscard]] u32 HashBlockNumber(u32 block_index, u32 level) const {
-    if (level == 0) {
-      if (block_index < kSTFSBlocksPerHashLevel[0]) {
-        return 0;
-      }
-      u32 block = (block_index / kSTFSBlocksPerHashLevel[0]) * block_step_[0];
-      block += ((block_index / kSTFSBlocksPerHashLevel[1]) + 1) * blocks_per_hash_table_;
-      if (block_index < kSTFSBlocksPerHashLevel[1]) {
-        return block;
-      }
-      return block + blocks_per_hash_table_;
-    }
-    if (level == 1) {
-      if (block_index < kSTFSBlocksPerHashLevel[1]) {
-        return block_step_[0];
-      }
-      return ((block_index / kSTFSBlocksPerHashLevel[1]) * block_step_[1]) + blocks_per_hash_table_;
-    }
-    return block_step_[1];
-  }
-
   [[nodiscard]] u64 HashBlockOffset(u32 block_index, u32 level) const {
-    return DataStart() + (static_cast<u64>(HashBlockNumber(block_index, level)) << 12);
+    return layout_.HashBlockOffset(block_index, level);
   }
 
   bool Load(u64 key, u64 offset) {
@@ -136,8 +99,7 @@ class STFSReader {
 
   const XContentPackageHeader& header_;
   std::span<const u8> file_;
-  u32 blocks_per_hash_table_ = 1;
-  std::array<u32, 2> block_step_{};
+  STFSLayout layout_;
   std::unordered_map<u64, STFSHashTable> cache_;
 };
 
