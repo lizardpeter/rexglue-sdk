@@ -44,6 +44,24 @@ REX_API void AndroidShutdown();
 
 REX_API u32 GetLogicalProcessorCount();
 
+// Host CPU numbers may be sparse (cpuset restrictions), and the first
+// 64 processor bits are the maximum represented by Thread::SetAffinityMask.
+// Zero means that a usable host mask cannot be obtained; don't pin.
+REX_API u64 GetAvailableProcessorMask();
+
+// Preserve guest CPU identity but select the nth allowed host processor.
+// On a host with fewer than six representable allowed processors, leave
+// scheduling to the OS instead of forcing all guest workers onto one CPU.
+constexpr u64 MapGuestProcessor(u64 allowed, u32 guest_cpu) {
+  if (guest_cpu >= 6) return 0;
+  u64 remaining = allowed;
+  u32 count = 0;
+  for (; remaining; remaining &= remaining - 1) ++count;
+  if (count < 6) return 0;
+  for (u32 i = 0; i < guest_cpu; ++i) allowed &= allowed - 1;
+  return allowed & (u64{0} - allowed);
+}
+
 /** Widens the process affinity to every processor. Does nothing on POSIX. */
 REX_API void WidenProcessAffinity();
 

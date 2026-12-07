@@ -42,6 +42,12 @@ void WidenProcessAffinity() {
   SetProcessAffinityMask(process_handle, system_affinity_mask);
 }
 
+u64 GetAvailableProcessorMask() {
+  DWORD_PTR process_mask=0, system_mask=0;
+  if (!GetProcessAffinityMask(GetCurrentProcess(), &process_mask, &system_mask)) return 0;
+  return static_cast<u64>(process_mask & system_mask);
+}
+
 u32 GetCallerSystemThreadID() {
   return static_cast<u32>(GetCurrentThreadId());
 }

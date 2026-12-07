@@ -58,10 +58,7 @@ void Fence::Wait() {
 }
 
 u32 GetLogicalProcessorCount() {
-  static u32 value = 0;
-  if (!value) {
-    value = std::thread::hardware_concurrency();
-  }
+  static const u32 value = std::thread::hardware_concurrency();
   return value;
 }
 

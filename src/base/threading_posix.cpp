@@ -244,6 +244,22 @@ void InstallSignalHandler(SignalType type) {
 
 void WidenProcessAffinity() {}
 
+u64 GetAvailableProcessorMask() {
+#if defined(__APPLE__)
+  return 0;  // pthread affinity masks are not supported here.
+#else
+  cpu_set_t available;
+  CPU_ZERO(&available);
+  // Query the thread-group leader, not a guest worker that may have
+  // inherited the creator's deliberately narrowed thread affinity.
+  if (sched_getaffinity(getpid(), sizeof(available), &available) != 0) return 0;
+  u64 result = 0;
+  for (int i = 0; i < std::min(CPU_SETSIZE, 64); ++i)
+    if (CPU_ISSET(i, &available)) result |= u64{1} << i;
+  return result;
+#endif
+}
+
 u32 GetCallerSystemThreadID() {
 #if defined(__APPLE__)
   return static_cast<u32>(pthread_mach_thread_np(pthread_self()));
@@ -1127,8 +1143,7 @@ class PosixCondition<Thread> : public PosixConditionBase {
     u64 result = 0;
     auto cpu_count = std::min(CPU_SETSIZE, 64);
     for (int i = 0; i < cpu_count; i++) {
-      auto set = CPU_ISSET(i, &cpu_set);
-      result |= set << i;
+      if (CPU_ISSET(i, &cpu_set)) result |= u64{1} << i;
     }
     return result;
 #endif

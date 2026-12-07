@@ -923,13 +923,16 @@ void KernelThread::SetActiveCPU(u8 cpu_index) {
     pcr.prcb_data.current_cpu = cpu_index;
   }
 
-  if (rex::platform::GetLogicalProcessorCount() >= 6) {
-    if (!GetRuntimeSettings().ignore_thread_affinities.Get()) {
-      thread_->SetAffinityMask(static_cast<u64>(1) << cpu_index);
+  if (!GetRuntimeSettings().ignore_thread_affinities.Get()) {
+    const auto allowed=rex::platform::GetAvailableProcessorMask();
+    const auto target=rex::platform::MapGuestProcessor(allowed,cpu_index);
+    if (target) {
+      thread_->SetAffinityMask(target);
+    } else {
+      static log::OncePerKey<1> too_few_cores_once;
+      REXSYS_WARN_ONCE(too_few_cores_once,0,
+          "No six-CPU host affinity map (mask={:016X}); using OS scheduler",allowed);
     }
-  } else {
-    static log::OncePerKey<1> too_few_cores_once;
-    REXSYS_WARN_ONCE(too_few_cores_once, 0, "Too few processor cores - scheduling will be wonky");
   }
 }
 
