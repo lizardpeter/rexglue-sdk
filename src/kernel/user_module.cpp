@@ -47,10 +47,28 @@ X_STATUS LoadXEXContinue(TitleRuntime& runtime, ModuleObject& module) {
   auto* memory = StateOf(runtime).GetAddressSpace();
   const auto& image = module.GetXEX()->GetImage();
   const auto header = image.GetHeaderBytes();
-  module.user.guest_xex_header = memory->SystemHeapAlloc(static_cast<u32>(header.size()));
+  if (header.size() < sizeof(XEXHeader) || header.size() > UINT32_MAX)
+    return X_STATUS_UNSUCCESSFUL;
+  const bool xex2 = image.GetHeader().magic == kXEX2Signature;
+  const u32 security_offset = image.GetHeader().security_offset;
+  if (xex2 &&
+      u64{security_offset} + offsetof(XEXSecurityInfoHeader, page_descriptors) > header.size())
+    return X_STATUS_UNSUCCESSFUL;
 
-  u8* xex_header_ptr = memory->TranslateVirtual(module.user.guest_xex_header);
+  const u32 guest_header = memory->SystemHeapAlloc(static_cast<u32>(header.size()));
+  if (!guest_header) return X_STATUS_NO_MEMORY;
+  const u64 guest_security = u64{guest_header} + security_offset;
+  if (xex2 && guest_security > UINT32_MAX) {
+    memory->SystemHeapFree(guest_header);
+    return X_STATUS_UNSUCCESSFUL;
+  }
+  u8* xex_header_ptr = memory->TranslateVirtual(guest_header);
   std::memcpy(xex_header_ptr, header.data(), header.size());
+  // Original XAM 816E1E74 dereferences the loaded XEX2 header's +0x10
+  // field as a guest address. The parsed file header retains its offset.
+  if (xex2)
+    reinterpret_cast<XEXHeader*>(xex_header_ptr)->security_offset = static_cast<u32>(guest_security);
+  module.user.guest_xex_header = guest_header;
 
   module.user.entry_point =
       image.GetOptHeaderValue(kXEXHeaderEntryPoint).value_or(module.user.entry_point);

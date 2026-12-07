@@ -372,7 +372,10 @@ static const struct {
     {
         0x90000000,
         0x9FFFFFFF,
-        0x0000000080000000ull,
+        // Independently allocated XEX heaps must not share backing bytes.
+        // In particular native dispatch tables in the 64 KiB heap cannot
+        // overwrite loaded images in the 4 KiB heap.
+        0x0000000090000000ull,
     },
     {
         0xA0000000,
