@@ -1102,7 +1102,7 @@ void ReleaseStfsDevice(u32 device) {
     state.stfs_devices.erase(it);
   }
   if (auto unmounted = state.GetFileSystem()->Unmount(released.name); !unmounted)
-    REXKRNL_WARN("STFS device {:08X} unmount of {} failed: {}", device, released.name,
+    REXKRNL_WARN("METRO_STFS device {:08X} unmount of {} failed: {}", device, released.name,
                  unmounted.error().message);
 }
 
@@ -1148,7 +1148,7 @@ u32 StfsCreateDevice_entry(u32 request, u32 request_bytes) {
   auto mounted = kernel::GetCurrentState().GetFileSystem()->MountStfsVolume(
       name, std::make_shared<PackageFileBacking>(std::move(file)), options);
   if (!mounted) {
-    REXKRNL_WARN("StfsCreateDevice {} failed: {}", name, mounted.error().message);
+    REXKRNL_WARN("METRO_STFS create name={} failed: {}", name, mounted.error().message);
     IoDeleteDevice_entry(device);
     (void)memory.Store(request + 0x48, be_u32{0});
     return ToXStatus(mounted.error(), X_STATUS_NOT_SUPPORTED);
@@ -1165,12 +1165,24 @@ u32 StfsCreateDevice_entry(u32 request, u32 request_bytes) {
   // XAM's private area follows the driver state and the cache entries (retail 800B0854).
   (void)memory.Store(request + 0x4C,
                      be_u32{extension + kStfsExtensionBytes + 8 * cache_entries});
-  REXKRNL_INFO("StfsCreateDevice {} device={:08X} data={:#x} blocks={} read_only={}", name, device,
+  REXKRNL_INFO("METRO_STFS create name={} device={:08X} data={:#x} blocks={} read_only={}", name, device,
                options.header_size, options.block_limit, options.read_only);
   return X_STATUS_SUCCESS;
 }
 
+namespace {
+X_STATUS StfsControl(u32 device_object, u32 command, u32 argument);
+}  // namespace
+
 u32 StfsControlDevice_entry(u32 device_object, u32 command, u32 argument) {
+  const X_STATUS status = StfsControl(device_object, command, argument);
+  REXKRNL_INFO("METRO_STFS control device={:08X} command={} status={:08X}", device_object, command,
+               status);
+  return status;
+}
+
+namespace {
+X_STATUS StfsControl(u32 device_object, u32 command, u32 argument) {
   if (command > 5) return X_STATUS_INVALID_DEVICE_REQUEST;
   auto volume = FindStfsVolume(device_object);
   if (!volume) return X_STATUS_INVALID_PARAMETER;
@@ -1197,6 +1209,7 @@ u32 StfsControlDevice_entry(u32 device_object, u32 command, u32 argument) {
   }
   return X_STATUS_INVALID_DEVICE_REQUEST;
 }
+}  // namespace
 
 u32 IoDismountVolume_entry(u32 device) {
   if (!FindStfsVolume(device)) {
@@ -1204,6 +1217,7 @@ u32 IoDismountVolume_entry(u32 device) {
     return X_STATUS_NOT_SUPPORTED;
   }
   ReleaseStfsDevice(device);
+  REXKRNL_INFO("METRO_STFS dismount device={:08X}", device);
   return X_STATUS_SUCCESS;
 }
 
