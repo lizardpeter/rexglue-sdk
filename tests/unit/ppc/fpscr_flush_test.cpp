@@ -67,3 +67,25 @@ REX_TEST_CASE("SetFlushMode does not write the host word when the mode is alread
   fpscr.SetFlushMode(true);
   CHECK(fpscr.csr == stale);
 }
+
+REX_TEST_CASE("metro_scalar_codegen: rounding update preserves actual host FP control",
+              "[ppc][metro_scalar_codegen]") {
+  const RestoreCSR restore;
+  rex::ppc::FPSCRRegister fpscr{};
+  using FPSCR=rex::ppc::FPSCRRegister;
+  fpscr.InitHost();
+  for(bool flush:{false,true}) {
+    fpscr.SetFlushMode(flush);
+    const u32 original=FPSCR::Platform::GetCSR();
+    for(u32 rn=0;rn<4;++rn) {
+      // Stale cached flush bits deliberately differ from the real host.
+      fpscr.csr=FPSCR::Platform::GetCSR() ^ static_cast<u32>(FPSCR::kFlushMask);
+      const u32 before=FPSCR::Platform::GetCSR();
+      fpscr.StoreToHost(rn);
+      const u32 after=FPSCR::Platform::GetCSR();
+      CHECK((after & ~FPSCR::kRoundMaskVal)==(before & ~FPSCR::kRoundMaskVal));
+      CHECK(fpscr.LoadFromHost()==rn);
+    }
+    CHECK((FPSCR::Platform::GetCSR() & FPSCR::kFlushMask)==(original & FPSCR::kFlushMask));
+  }
+}

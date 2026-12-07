@@ -297,6 +297,9 @@ struct FPSCRRegister {
    * @param value The guest rounding mode, one of the kRound constants.
    */
   void StoreToHost(u32 value) noexcept {
+    // The cached value belongs to the guest context, but host calls can
+    // update FP status between guest instructions. Change rounding only.
+    csr=GetCSR();
     csr &= ~kRoundMaskVal;
     csr |= Platform::kGuestToHost[value & kRoundMask];
     SetCSR(csr);
