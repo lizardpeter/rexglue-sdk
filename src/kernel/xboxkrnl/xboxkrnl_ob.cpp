@@ -450,8 +450,11 @@ u32 ObCreateSymbolicLink_entry(GuestPtrT<X_ANSI_STRING> path_ptr,
     path = path.substr(4);
   }
 
-  if (auto linked = kernel::GetCurrentState().GetFileSystem()->Link(path, target);
-      !linked && filesystem::CodeOf(linked.error()) != filesystem::FileSystemError::kExists) {
+  auto linked = kernel::GetCurrentState().GetFileSystem()->Link(path, target);
+  if (rex::string::utf8_starts_with_case(target, "\\Device\\Package_"))
+    REXKRNL_INFO("METRO_STFS link {} -> {} {}", path, target,
+                 linked ? std::string("ok") : linked.error().message);
+  if (!linked && filesystem::CodeOf(linked.error()) != filesystem::FileSystemError::kExists) {
     return X_STATUS_UNSUCCESSFUL;
   }
 

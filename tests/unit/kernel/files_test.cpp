@@ -1724,7 +1724,15 @@ REX_TEST_CASE("metro_io_runtime: an STFS device serves, commits and describes it
     CHECK(c.Load32(request+0x4C)==extension+0xC8+5*8);
     CHECK(c.Load32(extension+0x28)==package);
 
-    const u32 file=OpenGuest(c,"\\Device\\Content_Test\\Account",2);
+    // XAM reaches the volume through a symbolic link to the device name.
+    auto ansi=[&](std::string_view text){
+      const u32 string=c.Alloc(8);
+      c.Store32(string,static_cast<u32>(text.size()<<16|text.size()));
+      c.Store32(string+4,c.AllocString(text));
+      return string;
+    };
+    REQUIRE(c.Kernel("ObCreateSymbolicLink",{ansi("\\??\\_randtest:"),ansi(std::string(kDevice)+"\\")})==0);
+    const u32 file=OpenGuest(c,"_randtest:\\Account",2);
     REQUIRE(file);
     const u32 status_block=c.Alloc(8), data=c.AllocString("gamertag");
     REQUIRE(c.Kernel("NtWriteFile",{file,0,0,0,status_block,data,8,c.AllocQuad(0)})==0);

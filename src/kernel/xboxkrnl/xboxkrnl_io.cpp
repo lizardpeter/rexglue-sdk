@@ -175,11 +175,13 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
                                 *root_file->file, target_path, options)
                           : kernel::GetCurrentState().GetFileSystem()->Open(target_path, options);
   X_STATUS result = X_STATUS_SUCCESS;
+  std::string failure;
   filesystem::OpenAction file_action = filesystem::OpenAction::kDoesNotExist;
   if (opened) {
     file_action = opened->action;
   } else {
     result = ToXStatus(opened.error());
+    failure = opened.error().message;
     if (filesystem::CodeOf(opened.error()) == filesystem::FileSystemError::kExists) {
       file_action = filesystem::OpenAction::kExists;
     }
@@ -224,8 +226,8 @@ u32 NtCreateFile_entry(MappedU32 handle_out, u32 desired_access,
   if (XFAILED(result)) {
     REXKRNL_WARN(
         "NtCreateFile failed "
-        "path='{}' -> {:#x}",
-        target_path, result);
+        "path='{}' -> {:#x} ({})",
+        target_path, result, failure);
   } else {
     REXKRNL_TRACE(
         "NtCreateFile -> "
