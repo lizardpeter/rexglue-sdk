@@ -27,6 +27,16 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(std::string, command_line, "", "Arguments the title sees after default.xex",
               kUntilLaunch);
 
+
+  // User-controlled console preferences exposed to original XAM. These
+  // describe the hosted title, not a physical console's flash contents.
+  REX_SETTING(u32, console_screensaver, 0x1000, "XConfig screensaver preference");
+  REX_SETTING(u32, console_auto_shutdown, 0, "XConfig idle shutdown preference");
+  REX_SETTING(u32, console_camera_flags, 1, "XConfig camera preferences");
+  REX_SETTING(u32, console_keyboard_layout, 0, "XConfig keyboard layout preference");
+  REX_SETTING(u32, console_captions, 0, "XConfig closed captions preference");
+  REX_SETTING(u32, console_caption_flags, 0, "XConfig closed caption style flags");
+
   KernelSettings();
 };
 
