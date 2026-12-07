@@ -281,7 +281,9 @@ Result<void> XEXImage::ReadImports() {
   }
   constexpr u32 kLibraryHeaderSize = 0x28;
   u32 offset = table_size + 12;
-  for (u32 n = 0; n < table_count; ++n) {
+  // The string count counts distinct names, not import records.
+  // Retail dashboard 17559 uses two XAM records followed by xboxkrnl.
+  while (offset < total) {
     if (u64{offset} + kLibraryHeaderSize > total) {
       return FormatError<void>("XEX import library is out of range");
     }
