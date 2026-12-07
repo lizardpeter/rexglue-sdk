@@ -173,6 +173,12 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   // Only allocations owned by the compatibility IoCreateDevice export.
   std::mutex metro_utility_device_mutex;
   std::unordered_map<u32,u32> metro_utility_devices;
+  /** STFS volumes StfsCreateDevice mounted, by device object; guarded by the same mutex. */
+  struct StfsDevice {
+    std::string name;
+    std::shared_ptr<filesystem::ISTFSVolume> volume;
+  };
+  std::unordered_map<u32, StfsDevice> stfs_devices;
 
   /**
    * @return The file system, null before Load.

@@ -27,6 +27,7 @@
 #include <vector>
 
 #include <rex/filesystem/stfs.h>
+#include <rex/filesystem/stfs_volume.h>
 #include <rex/result.h>
 #include <rex/types.h>
 
@@ -34,17 +35,7 @@
 
 namespace rex::filesystem::detail {
 
-/** Random access to the package file holding a volume. */
-class STFSBacking {
- public:
-  virtual ~STFSBacking() = default;
-  /** Reads exactly buffer.size() bytes; reading past the end is an error. */
-  [[nodiscard]] virtual Result<void> ReadAt(u64 offset, std::span<u8> buffer) = 0;
-  /** Writes buffer at offset, extending the file when needed. */
-  [[nodiscard]] virtual Result<void> WriteAt(u64 offset, std::span<const u8> buffer) = 0;
-  [[nodiscard]] virtual Result<u64> GetSize() = 0;
-  [[nodiscard]] virtual Result<void> Flush() = 0;
-};
+using rex::filesystem::STFSBacking;
 
 /** One directory slot of the volume. */
 struct STFSVolumeEntry {
@@ -69,13 +60,19 @@ class STFSVolume {
    * @param header_size The package header size.
    * @param descriptor The volume descriptor from the package header.
    * @param read_only True for a read-only format volume, which refuses changes.
+   * @param block_limit Most blocks the volume may grow to (the request capacity / 4 KB in
+   *        retail), 0 for the two-level maximum. Growth past it fails with kDiskFull.
    */
   [[nodiscard]] static Result<std::unique_ptr<STFSVolume>> Open(
       std::shared_ptr<STFSBacking> backing, u64 header_size,
-      const STFSVolumeDescriptor& descriptor, bool read_only);
+      const STFSVolumeDescriptor& descriptor, bool read_only, u32 block_limit = 0);
 
   [[nodiscard]] bool IsReadOnly() const { return read_only_; }
   [[nodiscard]] bool IsDirty() const { return dirty_; }
+  /** Most blocks the volume may grow to. */
+  [[nodiscard]] u32 GetBlockLimit() const { return block_limit_; }
+  /** Blocks the working state uses or keeps for the committed state. */
+  [[nodiscard]] u32 GetUsedBlocks() const;
 
   /** Slots in use, in slot order. */
   [[nodiscard]] std::vector<u16> List(u16 parent) const;
@@ -125,7 +122,10 @@ class STFSVolume {
   [[nodiscard]] Result<void> Load(const STFSVolumeDescriptor& descriptor);
   [[nodiscard]] Result<STFSHashTable> ReadTable(u32 block_index, u32 level, bool secondary);
   [[nodiscard]] u32 TopLevel(u32 total_blocks) const;
-  [[nodiscard]] Result<u32> Allocate();
+  /** Allocates a block; a data block also leaves room for the directory blocks of the commit. */
+  [[nodiscard]] Result<u32> Allocate(bool directory = false);
+  [[nodiscard]] u32 DirectoryReserve(size_t entries) const;
+  [[nodiscard]] Result<void> Reserve(u32 blocks, size_t entries) const;
   void Release(u32 block);
   [[nodiscard]] Result<std::vector<u8>*> WritableBlock(u16 slot, size_t index);
   [[nodiscard]] Result<void> LoadBlock(u32 block, std::span<u8> out);
@@ -135,6 +135,7 @@ class STFSVolume {
   std::shared_ptr<STFSBacking> backing_;
   STFSLayout layout_;
   bool read_only_;
+  u32 block_limit_ = kMaxBlocks;
   bool dirty_ = false;
   bool directory_index_bounds_valid_ = false;
 

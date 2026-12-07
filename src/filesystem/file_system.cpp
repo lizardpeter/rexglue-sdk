@@ -19,6 +19,7 @@
 
 #include "filesystem/node_file.h"
 #include "filesystem/container_provider.h"
+#include "filesystem/stfs_provider.h"
 
 namespace rex::filesystem {
 
@@ -321,37 +322,67 @@ Result<void> FileSystem::Mount(const MountEntry& entry) {
   return Ok();
 }
 
-Result<void> FileSystem::MountStfsFile(std::string_view path, IFile& source) {
-  // The caller chooses one canonical device name. Refuse aliases, nested
-  // mount points, malformed paths and any shadowing of the active namespace.
+namespace {
+
+// One canonical device name: refuse aliases, nested mount points and malformed paths.
+bool ValidDeviceName(std::string_view path) {
   constexpr std::string_view prefix = "\\Device\\";
-  if (!string::utf8_starts_with_case(path, prefix) || path.size() <= prefix.size() ||
-      path.size() > 128 ||
-      path.substr(prefix.size()).find_first_not_of(
-          "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") != std::string_view::npos) {
-    return Err(BuildError(FileSystemError::kInvalidPath, "invalid STFS device name"));
-  }
-  const std::string name(path);
-  auto occupied = [&] {
-    auto intersects = [&](std::string_view other) {
-      return StartsWithComponents(name,other) || StartsWithComponents(other,name);
-    };
-    return std::ranges::any_of(providers_,[&](const auto& p){return intersects(p->GetMountPath());}) ||
-        std::ranges::any_of(links_,[&](const auto& link){return intersects(link.first);});
+  return string::utf8_starts_with_case(path, prefix) && path.size() > prefix.size() &&
+         path.size() <= 128 &&
+         path.substr(prefix.size()).find_first_not_of(
+             "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789_-") ==
+             std::string_view::npos;
+}
+
+}  // namespace
+
+bool FileSystem::DeviceNameOccupied(std::string_view name) const {
+  auto intersects = [&](std::string_view other) {
+    return StartsWithComponents(name, other) || StartsWithComponents(other, name);
   };
+  return std::ranges::any_of(providers_, [&](const auto& p) { return intersects(p->GetMountPath()); }) ||
+         std::ranges::any_of(links_, [&](const auto& link) { return intersects(link.first); });
+}
+
+Result<void> FileSystem::MountStfsFile(std::string_view path, IFile& source) {
+  if (!ValidDeviceName(path))
+    return Err(BuildError(FileSystemError::kInvalidPath, "invalid STFS device name"));
+  const std::string name(path);
   {
     std::lock_guard lock(mutex_);
-    if (occupied()) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
+    if (DeviceNameOccupied(name)) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
   }
   // Copy and parse the bounded snapshot without blocking unrelated mounts
   // or I/O for the duration of the host reads.
   REX_TRY(std::unique_ptr<Provider> provider, ContainerProvider::CreateSTFS(
       {name, ProviderType::kSTFS, {}, MountFlags::kNone, {}}, source));
   std::lock_guard lock(mutex_);
-  if (occupied()) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
+  if (DeviceNameOccupied(name)) return Err(BuildError(FileSystemError::kMountExists,"STFS device name already occupied"));
   providers_.push_back(std::move(provider));
   REXFS_DEBUG("mounted STFS open-file snapshot at '{}'", name);
   return Ok();
+}
+
+Result<std::shared_ptr<ISTFSVolume>> FileSystem::MountStfsVolume(
+    std::string_view path, std::shared_ptr<STFSBacking> backing, const STFSVolumeOptions& options) {
+  using Out = std::shared_ptr<ISTFSVolume>;
+  if (!ValidDeviceName(path))
+    return Err<Out>(BuildError(FileSystemError::kInvalidPath, "invalid STFS device name"));
+  const std::string name(path);
+  {
+    std::lock_guard lock(mutex_);
+    if (DeviceNameOccupied(name))
+      return Err<Out>(BuildError(FileSystemError::kMountExists, "STFS device name already occupied"));
+  }
+  // Reading the hash tables and directory takes host I/O; do it outside the mount lock.
+  REX_TRY(std::shared_ptr<STFSVolumeProvider> provider,
+          STFSVolumeProvider::Create(name, std::move(backing), options));
+  std::lock_guard lock(mutex_);
+  if (DeviceNameOccupied(name))
+    return Err<Out>(BuildError(FileSystemError::kMountExists, "STFS device name already occupied"));
+  providers_.push_back(provider);
+  REXFS_DEBUG("mounted writable STFS volume at '{}'", name);
+  return Out(provider, static_cast<ISTFSVolume*>(provider.get()));
 }
 
 Result<void> FileSystem::Unmount(std::string_view path) {

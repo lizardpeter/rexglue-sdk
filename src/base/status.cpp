@@ -41,6 +41,8 @@ X_STATUS ToXStatus(const rex::Error& error, X_STATUS unsupported) {
       return X_STATUS_SHARING_VIOLATION;
     case FileSystemError::kNotSameDevice:
       return X_STATUS_NOT_SAME_DEVICE;
+    case FileSystemError::kDiskFull:
+      return X_STATUS_DISK_FULL;
     case FileSystemError::kEndOfFile:
       return X_STATUS_END_OF_FILE;
     case FileSystemError::kUnsupported:

@@ -24,6 +24,7 @@
 #include <rex/filesystem/file_stat.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/mount.h>
+#include <rex/filesystem/stfs_volume.h>
 #include <rex/memory/host.h>
 #include <rex/result.h>
 #include <rex/types.h>
@@ -48,6 +49,17 @@ class IFileSystem : public NonCopyable {
 
   /** Mount a read-only STFS snapshot from an existing guest file, never a host path. */
   [[nodiscard]] virtual Result<void> MountStfsFile(std::string_view path, IFile& source) = 0;
+
+  /**
+   * Mounts a writable STFS volume at a device name (\\Device\\<name>), over a package file the
+   * backing reaches. Unmount removes it; files still open keep their nodes but fail.
+   *
+   * @return The volume's transaction control, kInvalidPath for a bad name, kMountExists when the
+   *         name or a path below or above it is taken, or the volume's open error.
+   */
+  [[nodiscard]] virtual Result<std::shared_ptr<ISTFSVolume>> MountStfsVolume(
+      std::string_view path, std::shared_ptr<STFSBacking> backing,
+      const STFSVolumeOptions& options) = 0;
 
   /**
    * Removes the mount with exactly this path. Its open files must be closed first.

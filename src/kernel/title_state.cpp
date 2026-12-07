@@ -445,6 +445,11 @@ void TitleState::Shutdown() {
   DestroySubsystems();
   EndServing();
   function_dispatcher_.reset();
+  {
+    // The volumes hold the package files' objects; release them with the mounts.
+    std::lock_guard lock(metro_utility_device_mutex);
+    stfs_devices.clear();
+  }
   if (file_system_) {
     file_system_->Clear();
     file_system_.reset();

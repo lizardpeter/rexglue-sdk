@@ -1653,7 +1653,7 @@ REX_TEST_CASE("metro_io_runtime: full attributes and volume query check guest sp
 }
 
 
-REX_TEST_CASE("metro_io_runtime: original STFS 88-byte ABI never fabricates successful device creation",
+REX_TEST_CASE("metro_io_runtime: STFS device requests are checked before any state changes",
               "[kernel][files][metro_io_runtime]") {
   KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller& c) {
@@ -1667,19 +1667,93 @@ REX_TEST_CASE("metro_io_runtime: original STFS 88-byte ABI never fabricates succ
     for (u32 selector : {0u, 4u, 5u, 255u}) {
       const u32 original_word=(selector<<24)|0x00a50050u;
       c.Store32(request+80,original_word);
+      // The cache count is checked first, then the backing handle (+0x18), as retail 800B04C8.
       CHECK(c.Kernel("StfsCreateDevice",{request,88})==
-            (selector<5 ? X_STATUS_INVALID_PARAMETER : X_STATUS_NOT_SUPPORTED));
+            (selector<5 ? X_STATUS_INVALID_PARAMETER : X_STATUS_INVALID_HANDLE));
       CHECK(c.Load32(request+80)==original_word);
       for (u32 off=0;off<88;off+=4)
         if (off!=80) CHECK(c.Load32(request+off)==0xA5A50000u+off);
     }
-    c.Store32(request+80,0xA5A50050u);
-    for (u32 command=0;command<=5;++command) {
-      CHECK(c.Kernel("StfsControlDevice",{0,command})==X_STATUS_INVALID_PARAMETER);
-      CHECK(c.Kernel("StfsControlDevice",{request,command})==X_STATUS_NOT_SUPPORTED);
-    }
-    CHECK(c.Kernel("StfsControlDevice",{request,6})==X_STATUS_INVALID_PARAMETER);
-    for (u32 off=0;off<88;off+=4) CHECK(c.Load32(request+off)==0xA5A50000u+off);
+    for (u32 command=0;command<=5;++command)
+      CHECK(c.Kernel("StfsControlDevice",{request,command,0})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("StfsControlDevice",{request,6,0})==X_STATUS_INVALID_DEVICE_REQUEST);
+  });
+}
+
+namespace {
+
+// Builds XAM's 88-byte request (docs/stfs-driver.md) for a package file handle.
+u32 StfsRequest(Caller& c, std::string_view device, u32 package, u32 descriptor_from = 0) {
+  const u32 request=c.Alloc(88);
+  for (u32 off=0;off<88;off+=4) c.Store32(request+off,0);
+  c.Store32(request,static_cast<u32>(device.size()<<16|device.size()));
+  c.Store32(request+4,c.AllocString(device));
+  c.Store64(request+0x08,0xA000);       // header rounded up to 4 KB
+  c.Store64(request+0x10,0x100000);     // 1 MB: 256 blocks
+  c.Store32(request+0x18,package);
+  if (descriptor_from)
+    for (u32 off=0;off<0x24;off+=4) c.Store32(request+0x1C+off,c.Load32(descriptor_from+off));
+  c.Store32(request+0x44,0x20);         // XAM's private area
+  c.Store32(request+0x50,0x05000000);   // five cache entries
+  return request;
+}
+
+u32 OpenGuest(Caller& c, std::string_view name, u32 disposition) {
+  const u32 handle_ptr=c.Alloc(4), status_block=c.Alloc(8);
+  const u32 status=c.Kernel("NtCreateFile",{handle_ptr,kReadWriteAccess,c.AllocAttributes(name),
+                                            status_block,0,0,0,disposition,0x20});
+  return status==0 ? c.Load32(handle_ptr) : 0;
+}
+
+}  // namespace
+
+REX_TEST_CASE("metro_io_runtime: an STFS device serves, commits and describes its package",
+              "[kernel][files][metro_io_runtime]") {
+  KernelFixture fixture([](const std::filesystem::path& root) { WriteScratch(root,"profile.pkg",0); });
+  MountScratch(fixture);
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    constexpr std::string_view kDevice="\\Device\\Content_Test";
+    const u32 package=OpenGuest(c,"scratch:\\profile.pkg",1);
+    REQUIRE(package);
+    const u32 request=StfsRequest(c,kDevice,package);
+    REQUIRE(c.Kernel("StfsCreateDevice",{request,88})==0);
+    const u32 device=c.Load32(request+0x48);
+    REQUIRE(device);
+    const u32 extension=c.Load32(device+0x18);
+    CHECK(c.Load32(request+0x4C)==extension+0xC8+5*8);
+    CHECK(c.Load32(extension+0x28)==package);
+
+    const u32 file=OpenGuest(c,"\\Device\\Content_Test\\Account",2);
+    REQUIRE(file);
+    const u32 status_block=c.Alloc(8), data=c.AllocString("gamertag");
+    REQUIRE(c.Kernel("NtWriteFile",{file,0,0,0,status_block,data,8,c.AllocQuad(0)})==0);
+    CHECK(c.Kernel("NtClose",{file})==0);
+
+    const u32 descriptor=c.Alloc(0x24);
+    CHECK(c.Kernel("StfsControlDevice",{device,0,0})==0);
+    CHECK(c.Kernel("StfsControlDevice",{device,2,0})==0);
+    CHECK(c.Kernel("StfsControlDevice",{device,3,descriptor})==0);
+    CHECK(c.Kernel("StfsControlDevice",{device,1,0})==0);
+    CHECK(c.Load8(descriptor)==0x24);
+    CHECK(c.Load32(descriptor+0x1C)>=2);  // total blocks: directory and data
+    CHECK(c.Kernel("IoDismountVolume",{device})==0);
+    c.Kernel("IoDeleteDevice",{device});
+    CHECK(OpenGuest(c,"\\Device\\Content_Test\\Account",1)==0);
+
+    // The descriptor XAM writes into the header reopens the committed volume.
+    const u32 again=StfsRequest(c,kDevice,package,descriptor);
+    REQUIRE(c.Kernel("StfsCreateDevice",{again,88})==0);
+    const u32 reopened=OpenGuest(c,"\\Device\\Content_Test\\Account",1);
+    REQUIRE(reopened);
+    const u32 buffer=c.Alloc(8);
+    REQUIRE(c.Kernel("NtReadFile",{reopened,0,0,0,status_block,buffer,8,c.AllocQuad(0)})==0);
+    CHECK(c.Load32(buffer)==0x67616D65u);  // "game"
+    CHECK(c.Kernel("NtClose",{reopened})==0);
+    const u32 second=c.Load32(again+0x48);
+    CHECK(c.Kernel("IoDismountVolume",{second})==0);
+    c.Kernel("IoDeleteDevice",{second});
+    CHECK(c.Kernel("NtClose",{package})==0);
   });
 }
 

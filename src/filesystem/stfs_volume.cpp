@@ -57,11 +57,12 @@ STFSVolume::STFSVolume(std::shared_ptr<STFSBacking> backing, u64 header_size, bo
 Result<std::unique_ptr<STFSVolume>> STFSVolume::Open(std::shared_ptr<STFSBacking> backing,
                                                      u64 header_size,
                                                      const STFSVolumeDescriptor& descriptor,
-                                                     bool read_only) {
+                                                     bool read_only, u32 block_limit) {
   if (!backing) return std::unexpected(Fail(FileSystemError::kIO, "STFS volume without a package file"));
   if (header_size < sizeof(XContentPackageHeader))
     return std::unexpected(Fail(FileSystemError::kCorrupt, "STFS package header is too short"));
   std::unique_ptr<STFSVolume> volume(new STFSVolume(std::move(backing), header_size, read_only));
+  if (block_limit) volume->block_limit_ = std::min(block_limit, kMaxBlocks);
   REX_TRY_VOID(volume->Load(descriptor));
   return volume;
 }
@@ -229,6 +230,7 @@ Result<u16> STFSVolume::Create(u16 parent, std::string_view name, bool directory
   u32 slot = 0;
   while (slot < entries_.size() && !entries_[slot].name.empty()) ++slot;
   if (slot >= kRoot) return std::unexpected(Fail(FileSystemError::kIO, "STFS directory is full"));
+  REX_TRY_VOID(Reserve(0, std::max<size_t>(entries_.size(), slot + 1)));
   if (slot == entries_.size()) entries_.emplace_back();
   STFSVolumeEntry& entry = entries_[slot];
   entry = {};
@@ -285,7 +287,31 @@ Result<void> STFSVolume::SetTimes(u16 slot, u16 create_date, u16 create_time, u1
   return Ok();
 }
 
-Result<u32> STFSVolume::Allocate() {
+u32 STFSVolume::GetUsedBlocks() const {
+  u32 used = 0;
+  for (u32 b = 0; b < states_.size(); ++b)
+    used += states_[b] == BlockState::kInUse || released_.contains(b);
+  return used;
+}
+
+u32 STFSVolume::DirectoryReserve(size_t entries) const {
+  // The next commit writes every directory block to a block allocated since the last commit.
+  const size_t needed = (entries + kEntriesPerBlock - 1) / kEntriesPerBlock;
+  u32 reserve = 0;
+  for (u32 block : directory_blocks_) reserve += !fresh_.contains(block);
+  if (needed > directory_blocks_.size()) reserve += static_cast<u32>(needed - directory_blocks_.size());
+  return reserve;
+}
+
+Result<void> STFSVolume::Reserve(u32 blocks, size_t entries) const {
+  if (u64{GetUsedBlocks()} + blocks + DirectoryReserve(entries) > block_limit_)
+    return std::unexpected(Fail(FileSystemError::kDiskFull, "STFS volume is at its block limit"));
+  return Ok();
+}
+
+Result<u32> STFSVolume::Allocate(bool directory) {
+  // Data never takes the blocks the next commit needs for the directory.
+  if (!directory) REX_TRY_VOID(Reserve(1, entries_.size()));
   // Reuse only blocks no committed state refers to.
   for (u32 b = 0; b < states_.size(); ++b) {
     if (states_[b] != BlockState::kInUse && !released_.contains(b)) {
@@ -295,8 +321,8 @@ Result<u32> STFSVolume::Allocate() {
       return b;
     }
   }
-  if (states_.size() >= kMaxBlocks)
-    return std::unexpected(Fail(FileSystemError::kUnsupported, "STFS volume exceeds two hash levels"));
+  if (states_.size() >= block_limit_)
+    return std::unexpected(Fail(FileSystemError::kDiskFull, "STFS volume is at its block limit"));
   const auto block = static_cast<u32>(states_.size());
   states_.push_back(BlockState::kInUse);
   next_.push_back(kEndOfChain);
@@ -403,13 +429,13 @@ Result<void> STFSVolume::WriteDirectory() {
   const auto needed = static_cast<size_t>((entries_.size() + kEntriesPerBlock - 1) / kEntriesPerBlock);
   // Directory blocks are kept once allocated, as the retail driver keeps them.
   while (directory_blocks_.size() < needed) {
-    REX_TRY(const u32 block, Allocate());
+    REX_TRY(const u32 block, Allocate(true));
     directory_blocks_.push_back(block);
   }
   for (size_t d = 0; d < directory_blocks_.size(); ++d) {
     u32& block = directory_blocks_[d];
     if (!fresh_.contains(block)) {
-      REX_TRY(const u32 moved, Allocate());
+      REX_TRY(const u32 moved, Allocate(true));
       Release(block);
       block = moved;
     }

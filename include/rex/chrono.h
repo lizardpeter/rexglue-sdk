@@ -238,6 +238,31 @@ inline u64 DecodeFATTimestamp(u32 date, u32 time) {
   return static_cast<u64>(file_time_seconds * HundredNano::den);
 }
 
+/**
+ * Converts Windows FILETIME ticks to a FAT date and time, the inverse of DecodeFATTimestamp.
+ * Seconds round down to an even count; times before 1980 or after 2107 clamp to the range.
+ *
+ * @return The date in the high 16 bits and the time in the low 16 bits.
+ */
+inline u32 EncodeFATTimestamp(u64 file_time) {
+  using namespace std::chrono;
+  const i64 unix_seconds = static_cast<i64>(file_time / HundredNano::den) +
+                           detail::NtSystemClock<detail::Domain::kHost>::GetUnixEpochDelta().count();
+  const sys_seconds stamp{seconds{unix_seconds}};
+  const sys_days day = floor<days>(stamp);
+  const year_month_day date{day};
+  const i32 y = static_cast<i32>(date.year());
+  if (y < 1980) return (1u << 5 | 1u) << 16;
+  if (y > 2107) return ((127u << 9 | 12u << 5 | 31u) << 16) | (23u << 11 | 59u << 5 | 29u);
+  const hh_mm_ss<seconds> clock{stamp - day};
+  const u32 fat_date = static_cast<u32>(y - 1980) << 9 |
+                       static_cast<u32>(unsigned{date.month()}) << 5 | unsigned{date.day()};
+  const u32 fat_time = static_cast<u32>(clock.hours().count()) << 11 |
+                       static_cast<u32>(clock.minutes().count()) << 5 |
+                       static_cast<u32>(clock.seconds().count() / 2);
+  return fat_date << 16 | fat_time;
+}
+
 }  // namespace rex
 
 // NOLINTNEXTLINE(bugprone-std-namespace-modification): permitted program defined clock

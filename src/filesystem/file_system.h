@@ -33,6 +33,9 @@ class FileSystem final : public IFileSystem {
  public:
   [[nodiscard]] Result<void> Mount(const MountEntry& entry) override;
   [[nodiscard]] Result<void> MountStfsFile(std::string_view path, IFile& source) override;
+  [[nodiscard]] Result<std::shared_ptr<ISTFSVolume>> MountStfsVolume(
+      std::string_view path, std::shared_ptr<STFSBacking> backing,
+      const STFSVolumeOptions& options) override;
   [[nodiscard]] Result<void> Unmount(std::string_view path) override;
   [[nodiscard]] std::vector<MountEntry> GetMounts() const override;
   [[nodiscard]] Result<void> Link(std::string_view link, std::string_view target) override;
@@ -65,6 +68,7 @@ class FileSystem final : public IFileSystem {
     std::string relative;
   };
 
+  [[nodiscard]] bool DeviceNameOccupied(std::string_view name) const;
   [[nodiscard]] Result<Resolved> ResolveMount(std::string_view path, bool log_missing = true) const;
   [[nodiscard]] Result<Node*> ResolveNode(std::string_view path) const;
   [[nodiscard]] std::vector<FileStat> ChildMountEntries(Node& directory) const;

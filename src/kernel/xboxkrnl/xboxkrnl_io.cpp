@@ -936,6 +936,10 @@ u32 NtDeviceIoControlFile_entry(u32 handle, u32 event_handle, u32 apc_routine, u
 // Compatibility allocation for the utility-drive caller. Original XAM
 // writes a DWORD at device+0x24 and reads the extension at +0x18.
 // This is storage only, not a registered STFS or hardware device.
+namespace {
+void ReleaseStfsDevice(u32 device);
+}  // namespace
+
 u32 IoCreateDevice_entry([[maybe_unused]] u32 driver, u32 extension_bytes,
                          [[maybe_unused]] u32 name, [[maybe_unused]] u32 type,
                          [[maybe_unused]] u32 exclusive, u32 out_struct) {
@@ -979,6 +983,7 @@ u32 IoCreateDevice_entry([[maybe_unused]] u32 driver, u32 extension_bytes,
 }
 
 void IoDeleteDevice_entry(u32 device) {
+  ReleaseStfsDevice(device);
   auto& state = kernel::GetCurrentState();
   std::lock_guard lock(state.metro_utility_device_mutex);
   const auto it = state.metro_utility_devices.find(device);
@@ -1028,28 +1033,178 @@ u32 IoSynchronousDeviceIoControlRequest_entry(u32 ioctl, [[maybe_unused]] Mapped
   return X_STATUS_NOT_SUPPORTED;
 }
 
+namespace {
+
+// The package file a volume lives in, reached through the file object of the handle XAM passed.
+// The device keeps the object referenced until dismount; XAM closes its handle only after that
+// (81680FC0), as the retail driver keeps using the handle (extension +0x28) until then.
+class PackageFileBacking final : public filesystem::STFSBacking {
+ public:
+  explicit PackageFileBacking(Pinned<FileObject> file) : file_(std::move(file)) {}
+
+  Result<void> ReadAt(u64 offset, std::span<u8> buffer) override {
+    std::lock_guard lock(file_->file_lock);
+    while (!buffer.empty()) {
+      REX_TRY(const size_t count, file_->file->Read(buffer, offset));
+      if (!count) return Err(filesystem::BuildError(filesystem::FileSystemError::kEndOfFile,
+                                                    "STFS read past the package end"));
+      buffer = buffer.subspan(count);
+      offset += count;
+    }
+    return Ok();
+  }
+  Result<void> WriteAt(u64 offset, std::span<const u8> buffer) override {
+    std::lock_guard lock(file_->file_lock);
+    while (!buffer.empty()) {
+      REX_TRY(const size_t count, file_->file->Write(buffer, offset));
+      if (!count) return Err(filesystem::BuildError(filesystem::FileSystemError::kIO,
+                                                    "STFS package write made no progress"));
+      buffer = buffer.subspan(count);
+      offset += count;
+    }
+    return Ok();
+  }
+  Result<u64> GetSize() override {
+    std::lock_guard lock(file_->file_lock);
+    file_->file->Refresh();
+    return file_->file->GetInfo().size;
+  }
+  Result<void> Flush() override {
+    std::lock_guard lock(file_->file_lock);
+    return file_->file->Flush();
+  }
+
+ private:
+  Pinned<FileObject> file_;
+};
+
+// Request layout (docs/stfs-driver.md, retail 800B04C8).
+constexpr u32 kStfsRequestBytes = 0x58;
+constexpr u32 kStfsMinimumCacheEntries = 5;
+constexpr u32 kStfsExtensionBytes = 0xC8;  // Driver state before the cache entries.
+
+std::shared_ptr<filesystem::ISTFSVolume> FindStfsVolume(u32 device) {
+  auto& state = kernel::GetCurrentState();
+  std::lock_guard lock(state.metro_utility_device_mutex);
+  const auto it = state.stfs_devices.find(device);
+  return it == state.stfs_devices.end() ? nullptr : it->second.volume;
+}
+
+// Unmounts the volume of a device; its open files fail from now on.
+void ReleaseStfsDevice(u32 device) {
+  auto& state = kernel::GetCurrentState();
+  TitleState::StfsDevice released;
+  {
+    std::lock_guard lock(state.metro_utility_device_mutex);
+    const auto it = state.stfs_devices.find(device);
+    if (it == state.stfs_devices.end()) return;
+    released = std::move(it->second);
+    state.stfs_devices.erase(it);
+  }
+  if (auto unmounted = state.GetFileSystem()->Unmount(released.name); !unmounted)
+    REXKRNL_WARN("STFS device {:08X} unmount of {} failed: {}", device, released.name,
+                 unmounted.error().message);
+}
+
+}  // namespace
+
 u32 StfsCreateDevice_entry(u32 request, u32 request_bytes) {
-  // Three original 17559 XAM callers pass the same 88-byte in/out request.
-  // +72 and +76 are outputs consumed immediately after nonnegative status.
-  // Until their exact device-object ownership is reconstructed, do not
-  // return success with untouched outputs or invent a host device pointer.
-  if (!request || request_bytes != 88) return X_STATUS_INVALID_PARAMETER;
+  if (!request || request_bytes != kStfsRequestBytes) return X_STATUS_INVALID_PARAMETER;
   auto& memory = kernel::GetCurrent().GetGuestMemory();
   const auto input = memory.GetReadOnlySpan(request, request_bytes);
   if (!input || !memory.GetWritableSpan(request, request_bytes))
     return X_STATUS_ACCESS_VIOLATION;
-  // Retail 17559 (800B04EC) checks this selector before querying the
-  // volume for the backing file handle at +24.
-  if (static_cast<unsigned>((*input)[80]) < 5u)
-    return X_STATUS_INVALID_PARAMETER;
-  return X_STATUS_NOT_SUPPORTED;
+  const auto* raw = reinterpret_cast<const u8*>(input->data());
+  const u32 cache_entries = raw[0x50];
+  if (cache_entries < kStfsMinimumCacheEntries) return X_STATUS_INVALID_PARAMETER;
+
+  const u32 handle = memory::load_and_swap<u32>(raw + 0x18);
+  auto file = kernel::GetCurrent().GetObjectTable().Get<FileObject>(handle);
+  if (!file) return X_STATUS_INVALID_HANDLE;
+  std::string name;
+  if (const auto status = CheckedAnsiPath(request, name); status != X_STATUS_SUCCESS)
+    return status;
+
+  filesystem::STFSVolumeOptions options;
+  options.header_size = memory::load_and_swap<u64>(raw + 0x08);
+  std::memcpy(&options.descriptor, raw + 0x1C, sizeof(options.descriptor));
+  options.read_only = (raw[0x1C + 2] & 1) != 0;
+  const u64 blocks = memory::load_and_swap<u64>(raw + 0x10) >> 12;
+  options.block_limit = blocks > 0xFFFFFFFFull ? 0xFFFFFFFFu : static_cast<u32>(blocks);
+  if (!options.block_limit) return X_STATUS_INVALID_PARAMETER;
+
+  // The device: retail IoCreateDevice(driver 8004325C, 0xC8 + 8 x cache + private, name, 0x3D),
+  // whose object lands in the request's output field.
+  const u32 private_bytes = memory::load_and_swap<u32>(raw + 0x44);
+  const u64 extension_bytes = u64{kStfsExtensionBytes} + 8ull * cache_entries + private_bytes;
+  if (extension_bytes > 0x100000) return X_STATUS_INVALID_PARAMETER;
+  if (const auto status = IoCreateDevice_entry(0, static_cast<u32>(extension_bytes), request,
+                                               0x3D, 0, request + 0x48);
+      status != X_STATUS_SUCCESS)
+    return status;
+  const u32 device = memory.Load<be_u32>(request + 0x48).value_or(be_u32{0});
+  const u32 extension = memory.Load<be_u32>(device + 0x18).value_or(be_u32{0});
+
+  auto mounted = kernel::GetCurrentState().GetFileSystem()->MountStfsVolume(
+      name, std::make_shared<PackageFileBacking>(std::move(file)), options);
+  if (!mounted) {
+    REXKRNL_WARN("StfsCreateDevice {} failed: {}", name, mounted.error().message);
+    IoDeleteDevice_entry(device);
+    (void)memory.Store(request + 0x48, be_u32{0});
+    return ToXStatus(mounted.error(), X_STATUS_NOT_SUPPORTED);
+  }
+  {
+    auto& state = kernel::GetCurrentState();
+    std::lock_guard lock(state.metro_utility_device_mutex);
+    state.stfs_devices[device] = {name, std::move(*mounted)};
+  }
+  // Retail fields XAM may read back: the backing handle, request +0x40 and flag +0x53.
+  (void)memory.Store(extension + 0x28, be_u32{handle});
+  (void)memory.Store(extension + 0x34, be_u32{memory::load_and_swap<u32>(raw + 0x40)});
+  (void)memory.Store(extension + 0x77, u8{raw[0x53]});
+  // XAM's private area follows the driver state and the cache entries (retail 800B0854).
+  (void)memory.Store(request + 0x4C,
+                     be_u32{extension + kStfsExtensionBytes + 8 * cache_entries});
+  REXKRNL_INFO("StfsCreateDevice {} device={:08X} data={:#x} blocks={} read_only={}", name, device,
+               options.header_size, options.block_limit, options.read_only);
+  return X_STATUS_SUCCESS;
 }
 
-u32 StfsControlDevice_entry(u32 device_object, u32 ioctl) {
-  // Original command values 0..5 are verified, but their buffer/device
-  // lifetime contracts are incomplete. Do not dereference unknown state.
-  if (!device_object || ioctl > 5) return X_STATUS_INVALID_PARAMETER;
-  return X_STATUS_NOT_SUPPORTED;
+u32 StfsControlDevice_entry(u32 device_object, u32 command, u32 argument) {
+  if (command > 5) return X_STATUS_INVALID_DEVICE_REQUEST;
+  auto volume = FindStfsVolume(device_object);
+  if (!volume) return X_STATUS_INVALID_PARAMETER;
+  switch (command) {
+    case 0:  // Lock and unlock (80088FA0, 800890F8) bracket XAM's commit sequence. Each host
+    case 1:  // volume operation is atomic under the mount's mutex, so the bracket adds nothing.
+    case 5:
+      return X_STATUS_SUCCESS;
+    case 2:
+      if (auto committed = volume->Commit(); !committed)
+        return ToXStatus(committed.error(), X_STATUS_UNSUCCESSFUL);
+      return X_STATUS_SUCCESS;
+    case 3: {
+      const auto descriptor = volume->GetDescriptor();
+      auto out = kernel::GetCurrent().GetGuestMemory().GetWritableSpan(argument, sizeof(descriptor));
+      if (!out) return X_STATUS_ACCESS_VIOLATION;
+      std::memcpy(out->data(), &descriptor, sizeof(descriptor));
+      return X_STATUS_SUCCESS;
+    }
+    case 4:
+      if (auto discarded = volume->Discard(); !discarded)
+        return ToXStatus(discarded.error(), X_STATUS_UNSUCCESSFUL);
+      return X_STATUS_SUCCESS;
+  }
+  return X_STATUS_INVALID_DEVICE_REQUEST;
+}
+
+u32 IoDismountVolume_entry(u32 device) {
+  if (!FindStfsVolume(device)) {
+    REXKRNL_WARN("IoDismountVolume of a device without a hosted volume {:08X}", device);
+    return X_STATUS_NOT_SUPPORTED;
+  }
+  ReleaseStfsDevice(device);
+  return X_STATUS_SUCCESS;
 }
 
 }  // namespace rex::kernel::xboxkrnl
@@ -1138,7 +1293,7 @@ REX_EXPORT_STUB(__imp__IoCheckShareAccess);
 REX_EXPORT_STUB(__imp__IoCompleteRequest);
 REX_EXPORT_STUB(__imp__IoCreateFile);
 REX_EXPORT(__imp__IoDeleteDevice, rex::kernel::xboxkrnl::IoDeleteDevice_entry)
-REX_EXPORT_STUB(__imp__IoDismountVolume);
+REX_EXPORT(__imp__IoDismountVolume, rex::kernel::xboxkrnl::IoDismountVolume_entry)
 REX_EXPORT_STUB(__imp__IoFreeIrp);
 REX_EXPORT_STUB(__imp__IoInitializeIrp);
 REX_EXPORT_STUB(__imp__IoInvalidDeviceRequest);

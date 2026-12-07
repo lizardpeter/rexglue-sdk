@@ -13,6 +13,7 @@
 #include <rex/chrono.h>
 
 using rex::DecodeFATTimestamp;
+using rex::EncodeFATTimestamp;
 
 REX_TEST_CASE("A FAT date and time decode to their FILETIME", "[base]") {
   CHECK(DecodeFATTimestamp(0x5D43, 0x645C) == 134355044960000000ull);
@@ -24,4 +25,16 @@ REX_TEST_CASE("The FAT epoch decodes to 1980-01-01", "[base]") {
 
 REX_TEST_CASE("Month 0 carries back to December of the year before", "[base]") {
   CHECK(DecodeFATTimestamp(0x0001, 0x0000) == 119573280000000000ull);
+}
+
+REX_TEST_CASE("A FILETIME encodes to the FAT date and time it decodes from", "[base]") {
+  CHECK(EncodeFATTimestamp(134355044960000000ull) == (0x5D43u << 16 | 0x645Cu));
+  CHECK(EncodeFATTimestamp(119600064000000000ull) == (0x0021u << 16));
+  // An odd second rounds down to the 2 second unit.
+  CHECK(EncodeFATTimestamp(134355044960000000ull + 10'000'000ull) == (0x5D43u << 16 | 0x645Cu));
+}
+
+REX_TEST_CASE("FILETIMEs outside the FAT range clamp", "[base]") {
+  CHECK(EncodeFATTimestamp(0) == (0x0021u << 16));
+  CHECK(EncodeFATTimestamp(~0ull >> 1) == (0xFF9Fu << 16 | 0xBF7Du));
 }
