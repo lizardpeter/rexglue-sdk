@@ -786,8 +786,17 @@ bool GuestAddressSpace::InitializeFunctionTable(u32 code_base, u32 code_size, u3
       "(+{:08X} thunk reserve)",
       table_base, table_size, code_base, code_base + code_size, kThunkReserveSize);
 
-  if (!heaps_.v80000000.AllocFixed(
-          table_base, table_size, 0x10000,
+  // XEX images may live in either virtual XEX heap. The Metro dashboard
+  // is in the 4 KiB page heap (0x90000000), not the 64 KiB heap.
+  auto* table_heap = LookupHeap(table_base);
+  const u64 table_end = static_cast<u64>(table_base) + table_size;
+  if (!table_heap || table_base < 0x80000000 || table_base >= 0xA0000000 ||
+      table_size == 0 || table_end > 0xA0000000 ||
+      LookupHeap(static_cast<u32>(table_end - 1)) != table_heap) {
+    REXSYS_FAIL(false, "Function table outside a single XEX heap at {:08X}", table_base);
+  }
+  if (!table_heap->AllocFixed(
+          table_base, table_size, table_heap->GetPageSize(),
           kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
           kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite)) {
     REXSYS_FAIL(false, "Failed to allocate function table at {:08X}", table_base);
@@ -829,7 +838,11 @@ bool GuestAddressSpace::DestroyFunctionTable(u32 code_base) {
   REXSYS_DEBUG("Destroying function table at {:08X}, size {:08X} for code {:08X}-{:08X}",
                table_base, table_size, logged_code_base, logged_code_base + logged_code_size);
 
-  heaps_.v80000000.Release(table_base);
+  auto* table_heap = LookupHeap(table_base);
+  if (!table_heap || table_base < 0x80000000 || table_base >= 0xA0000000) {
+    REXSYS_FAIL(false, "Function table release outside XEX heap at {:08X}", table_base);
+  }
+  table_heap->Release(table_base);
   return true;
 }
 
