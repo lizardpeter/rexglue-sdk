@@ -56,7 +56,7 @@ u32 XexGetModuleHandle_entry(MappedString module_name, MappedU32 hmodule_ptr) {
     module_handle = kernel::GetCurrent().GetModuleRegistry().GetExecutable().value_or(0);
   } else {
     module_handle =
-        kernel::GetCurrent().GetModuleRegistry().GetModule(module_name.GetValue()).value_or(0);
+        kernel::GetCurrent().FindGuestModule(module_name.GetValue());
   }
 
   auto module = kernel::GetCurrent().GetObjectTable().Get<ModuleObject>(module_handle);
@@ -101,7 +101,7 @@ u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_fla
   {
     std::lock_guard lock(modules.GetLoadCountMutex());
     auto module = runtime.GetObjectTable().Get<ModuleObject>(
-        modules.GetModule(module_name.GetValue()).value_or(0));
+        runtime.FindGuestModule(module_name.GetValue()));
     if (module) {
       hmodule = module->hmodule_ptr;
       auto ldr_data =
@@ -109,6 +109,11 @@ u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_fla
       ldr_data->load_count++;
       result = X_STATUS_SUCCESS;
     }
+  }
+
+  if (!hmodule && runtime.IsSelectedRetailXamName(module_name.GetValue())) {
+    *hmodule_ptr = 0;
+    return X_STATUS_INVALID_HANDLE;
   }
 
   if (!hmodule) {
@@ -143,6 +148,11 @@ u32 XexUnloadImage_entry(MappedVoid hmodule) {
   {
     std::lock_guard lock(kernel::GetCurrent().GetModuleRegistry().GetLoadCountMutex());
     auto ldr_data = hmodule.As<X_LDR_DATA_TABLE_ENTRY*>();
+    // The system instance is owned by the title startup, not by the
+    // guest dynamic-load reference. Preserve that reference until shutdown.
+    if (hmodule.GetGuestAddress() == StateOf(kernel::GetCurrent()).retail_xam_hmodule &&
+        ldr_data->load_count <= 1) return X_STATUS_SUCCESS;
+    if (!ldr_data->load_count) return X_STATUS_INVALID_HANDLE;
     last_ref = (--ldr_data->load_count == 0);
   }
 

@@ -22,6 +22,10 @@
 #include <rex/filesystem/xdbf.h>
 #include "kernel/categories.h"
 #include <rex/kernel/object/object.h>
+#include <rex/kernel/object/module_object.h>
+#include <rex/kernel/object/object_table.h>
+#include <rex/kernel/module.h>
+#include <rex/string/text.h>
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/result.h>
 #include <rex/setting.h>
@@ -313,6 +317,42 @@ GuestMemory& TitleRuntime::GetGuestMemory() const {
 kernel::IModuleRegistry& TitleRuntime::GetModuleRegistry() {
   return state_->GetModuleRegistry();
 }
+
+bool TitleRuntime::SelectRetailXam(u32 handle) {
+  if (!IsLoaded() || IsRunning() || !handle || state_->retail_xam_hmodule) return false;
+  auto& registry = GetModuleRegistry();
+  const auto user = registry.FindUserModule("xam.xex");
+  const auto kernel = registry.FindKernelModule("xam");
+  if (!user || *user != handle || !kernel || *kernel == handle) return false;
+  auto object = GetObjectTable().Get<ModuleObject>(handle);
+  if (!object || object->type != ModuleType::kUser || !object->GetXEX() ||
+      !object->hmodule_ptr || !object->user.is_dll_module ||
+      !FindFunction(object->user.entry_point)) return false;
+  // The caller owns the original load reference; guest unload must not
+  // consume it. SDK-internal registry lookups remain unchanged.
+  state_->retail_xam_hmodule = object->hmodule_ptr;
+  return true;
+}
+
+bool TitleRuntime::IsSelectedRetailXamName(std::string_view name) const {
+  if (!state_->retail_xam_hmodule) return false;
+  for (const auto alias : {"xam", "xam.xex", "game:\\xam.xex",
+                           "flash:\\xam.xex", "\\Device\\Flash\\xam.xex",
+                           "\\SystemRoot\\xam.xex"}) {
+    if (rex::string::utf8_equal_case(name, alias)) return true;
+  }
+  return false;
+}
+
+u32 TitleRuntime::FindGuestModule(std::string_view name) {
+  auto& registry = GetModuleRegistry();
+  if (!IsSelectedRetailXamName(name)) return registry.GetModule(name).value_or(0);
+  const auto handle = registry.FindUserModule("xam.xex");
+  if (!handle) return 0;
+  auto object = GetObjectTable().Get<ModuleObject>(*handle);
+  return object && object->hmodule_ptr == state_->retail_xam_hmodule ? *handle : 0;
+}
+
 
 rex::xam::IContentManager& TitleRuntime::GetContentManager() {
   return state_->GetContentManager();

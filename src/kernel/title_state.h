@@ -372,6 +372,7 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   kernel::shim::GuestHeap heap;
   std::atomic<u32> fiber_count{0}; /**< Fibers created, for unique IDs. */
   std::atomic<u32> audio_submit_logs{0};
+  u32 retail_xam_hmodule = 0;
   // Device context ownership belongs to the attached title, not the host process.
   rex::hid::IInputSystem* hosted_pad_input = nullptr;
   std::atomic<u32> hosted_pad_binding_callback{0};

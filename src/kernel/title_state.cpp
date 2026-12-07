@@ -436,6 +436,7 @@ void TitleState::Shutdown() {
     return;
   }
   StopThreads();
+  retail_xam_hmodule = 0;
   DetachSystems();
   DestroySubsystems();
   EndServing();

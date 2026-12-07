@@ -12,6 +12,7 @@
 #pragma once
 
 #include <memory>
+#include <string_view>
 
 #include <rex/platform.h>
 #include <rex/utility.h>
@@ -179,6 +180,12 @@ class REX_KERNEL_API TitleRuntime final : public rex::NonCopyable {
   u32 AnnounceHostedPads();
 
   kernel::IModuleRegistry& GetModuleRegistry();
+
+  /** Select a verified loaded retail XAM before launch. The original load reference stays pinned. */
+  bool SelectRetailXam(u32 handle);
+  bool IsSelectedRetailXamName(std::string_view name) const;
+  /** Resolve a guest loader request, without changing internal SDK module resolution. */
+  u32 FindGuestModule(std::string_view name);
 
   rex::xam::IContentManager& GetContentManager();
 
