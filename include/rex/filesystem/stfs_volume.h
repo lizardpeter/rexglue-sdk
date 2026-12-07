@@ -48,8 +48,11 @@ class ISTFSVolume {
   virtual ~ISTFSVolume() = default;
   /** Writes every change and makes it the committed state. */
   [[nodiscard]] virtual Result<void> Commit() = 0;
-  /** Returns to the committed state. Files opened before become unusable. */
-  [[nodiscard]] virtual Result<void> Discard() = 0;
+  /**
+   * Records that the package header now holds the committed descriptor (command 4); the
+   * previous state's blocks become reusable.
+   */
+  virtual void Acknowledge() = 0;
   /** The descriptor of the committed state. */
   [[nodiscard]] virtual STFSVolumeDescriptor GetDescriptor() const = 0;
 };

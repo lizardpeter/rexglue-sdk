@@ -29,14 +29,10 @@ using detail::STFSVolume;
 constexpr u32 kSectorsPerBlock = kSTFSBlockSize / kBytesPerSector;
 constexpr u32 kMaxNameLength = sizeof(STFSDirectoryEntry::name);
 
-rex::Error Stale() {
-  return BuildError(FileSystemError::kIO, "the STFS volume returned to its committed state");
-}
-
 class STFSNode final : public Node {
  public:
   STFSNode(STFSVolumeProvider& provider, Node* parent, std::string path, u16 slot)
-      : Node(provider, parent, std::move(path)), slot_(slot), generation_(provider.GetGeneration()) {
+      : Node(provider, parent, std::move(path)), slot_(slot) {
     if (!parent) info_.attributes = FileAttributes::kDirectory;
   }
 
@@ -75,14 +71,7 @@ class STFSNode final : public Node {
     info_.allocation_size = static_cast<u64>(entry->blocks.size()) * kSTFSBlockSize;
   }
 
-  /** Returns the slot, or an error once the volume left the state this node was built from. */
-  [[nodiscard]] Result<u16> Slot() const {
-    if (generation_ != Provider().GetGeneration()) return Err<u16>(Stale());
-    return slot_;
-  }
-
-  /** Follows the provider to a rebuilt tree; only the root, whose slot never changes. */
-  void Rebind() { generation_ = Provider().GetGeneration(); }
+  [[nodiscard]] Result<u16> Slot() const { return slot_; }
 
   [[nodiscard]] STFSVolumeProvider& Provider() const {
     return static_cast<STFSVolumeProvider&>(GetProvider());
@@ -170,7 +159,6 @@ class STFSNode final : public Node {
 
  private:
   u16 slot_;
-  u64 generation_;
 };
 
 class STFSStream final : public NodeStream {
@@ -223,10 +211,6 @@ Result<std::unique_ptr<NodeStream>> STFSNode::Open(Access access) {
   if (IsReadOnly() && (access & (Access::kWriteData | Access::kAppendData)) != Access::kNone)
     return Err<std::unique_ptr<NodeStream>>(BuildError(
         FileSystemError::kAccessDenied, std::format("'{}' is on a read only mount", info_.absolute_path)));
-  {
-    std::lock_guard lock(GetProvider().GetMutex());
-    REX_TRY_VOID(Slot());
-  }
   return std::unique_ptr<NodeStream>(std::make_unique<STFSStream>(*this, access));
 }
 
@@ -249,16 +233,7 @@ Result<std::shared_ptr<STFSVolumeProvider>> STFSVolumeProvider::Create(
 }
 
 void STFSVolumeProvider::Build() {
-  ++generation_;
-  if (!root_) {
-    root_ = std::make_unique<STFSNode>(*this, nullptr, std::string(), STFSVolume::kRoot);
-  } else {
-    // Entries opened before keep their nodes until closed, but no longer reach the volume.
-    std::vector<Node*> children;
-    for (const auto& child : root_->GetChildren()) children.push_back(child.get());
-    for (Node* child : children) root_->RemoveChild(*child);
-    static_cast<STFSNode&>(*root_).Rebind();
-  }
+  root_ = std::make_unique<STFSNode>(*this, nullptr, std::string(), STFSVolume::kRoot);
   static_cast<STFSNode&>(*root_).Populate();
 }
 
@@ -275,11 +250,9 @@ Result<void> STFSVolumeProvider::Commit() {
   return volume_->Commit();
 }
 
-Result<void> STFSVolumeProvider::Discard() {
+void STFSVolumeProvider::Acknowledge() {
   std::lock_guard lock(GetMutex());
-  REX_TRY_VOID(volume_->Discard());
-  Build();
-  return Ok();
+  volume_->Acknowledge();
 }
 
 STFSVolumeDescriptor STFSVolumeProvider::GetDescriptor() const {

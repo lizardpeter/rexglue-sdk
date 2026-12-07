@@ -80,6 +80,7 @@ Result<void> STFSVolume::Load(const STFSVolumeDescriptor& descriptor) {
   pending_.clear();
   fresh_.clear();
   released_.clear();
+  retired_.clear();
   tables_.clear();
   entries_.clear();
   directory_blocks_.clear();
@@ -290,7 +291,7 @@ Result<void> STFSVolume::SetTimes(u16 slot, u16 create_date, u16 create_time, u1
 u32 STFSVolume::GetUsedBlocks() const {
   u32 used = 0;
   for (u32 b = 0; b < states_.size(); ++b)
-    used += states_[b] == BlockState::kInUse || released_.contains(b);
+    used += states_[b] == BlockState::kInUse || released_.contains(b) || retired_.contains(b);
   return used;
 }
 
@@ -314,7 +315,7 @@ Result<u32> STFSVolume::Allocate(bool directory) {
   if (!directory) REX_TRY_VOID(Reserve(1, entries_.size()));
   // Reuse only blocks no committed state refers to.
   for (u32 b = 0; b < states_.size(); ++b) {
-    if (states_[b] != BlockState::kInUse && !released_.contains(b)) {
+    if (states_[b] != BlockState::kInUse && !released_.contains(b) && !retired_.contains(b)) {
       states_[b] = BlockState::kInUse;
       fresh_.insert(b);
       pending_[b].assign(kBlock, 0);
@@ -500,8 +501,10 @@ Result<void> STFSVolume::Commit() {
     const u64 offset = layout_.HashBlockOffset(first_block, level);
     note_end(offset + 2ull * kBlock);
     if (table.committed && std::memcmp(&table.data, &data, sizeof(data)) == 0) return &table;
-    // A table already on disk moves to its other backing block; a new one starts in the first.
-    const bool secondary = table.committed ? !table.secondary : false;
+    // A table the durable descriptor reaches moves to its other backing block, once until the
+    // next acknowledgement; after that move, or for a new table, its block holds nothing durable.
+    const bool secondary = table.committed && !table.moved ? !table.secondary : table.secondary;
+    table.moved = true;
     REX_TRY_VOID(backing_->WriteAt(offset + (secondary ? kBlock : 0),
                                    {reinterpret_cast<const u8*>(&data), sizeof(data)}));
     table.data = data;
@@ -578,10 +581,17 @@ Result<void> STFSVolume::Commit() {
   }
   pending_.clear();
   fresh_.clear();
+  // The header still names the previous state until StfsControlDevice command 4.
+  retired_.insert(released_.begin(), released_.end());
   released_.clear();
   dirty_ = false;
   committed_descriptor_ = BuildDescriptor();
   return Ok();
+}
+
+void STFSVolume::Acknowledge() {
+  retired_.clear();
+  for (auto& [key, table] : tables_) table.moved = false;
 }
 
 Result<void> STFSVolume::Discard() {

@@ -50,6 +50,13 @@ class MemoryBacking final : public STFSBacking {
   u32 writes = 0;
 };
 
+// What XAM does around a header write: commit (command 2), then acknowledge (command 4).
+Result<void> CommitAndAcknowledge(STFSVolume& volume) {
+  REX_TRY_VOID(volume.Commit());
+  volume.Acknowledge();
+  return Ok();
+}
+
 std::vector<u8> Pattern(size_t size, u8 seed) {
   std::vector<u8> v(size);
   for (size_t i = 0; i < size; ++i) v[i] = static_cast<u8>(seed + i * 7 + (i >> 9));
@@ -173,7 +180,7 @@ REX_TEST_CASE("STFS volume: files written and committed parse strictly and verif
   const auto a = Pattern(0x194, 3), g = Pattern(10000, 9);
   REQUIRE(volume->Write(*account, 0, a));
   REQUIRE(volume->Write(*gpd, 0, g));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d = volume->GetDescriptor();
   CHECK(d.descriptor_length == 0x24);
   CHECK(d.total_block_count == 5u);  // directory, Account, three blocks of the gpd
@@ -205,13 +212,13 @@ REX_TEST_CASE("STFS volume: the previous commit stays readable after the next on
   REQUIRE(file);
   const auto first = Pattern(9000, 1);
   REQUIRE(volume->Write(*file, 0, first));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d1 = volume->GetDescriptor();
 
   auto second = first;
   std::fill(second.begin() + 4000, second.begin() + 4100, 0xEE);
   REQUIRE(volume->Write(*file, 4000, std::span(second).subspan(4000, 100)));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d2 = volume->GetDescriptor();
   CHECK(d2.flags.bits.root_active_index != d1.flags.bits.root_active_index);
   VerifyHashTree(backing->bytes, d2);
@@ -235,7 +242,7 @@ REX_TEST_CASE("STFS volume: more than 170 blocks uses a second hash level",
   REQUIRE(file);
   const auto contents = Pattern(250 * 0x1000 + 123, 5);
   REQUIRE(volume->Write(*file, 0, contents));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d1 = volume->GetDescriptor();
   CHECK(d1.total_block_count == 252u);  // directory + 251 data blocks
   VerifyHashTree(backing->bytes, d1);
@@ -247,7 +254,7 @@ REX_TEST_CASE("STFS volume: more than 170 blocks uses a second hash level",
   changed[200 * 0x1000] ^= 0xFF;
   REQUIRE(volume->Write(*file, 10, std::span(changed).subspan(10, 1)));
   REQUIRE(volume->Write(*file, 200 * 0x1000, std::span(changed).subspan(200 * 0x1000, 1)));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d2 = volume->GetDescriptor();
   VerifyHashTree(backing->bytes, d2);
   VerifyHashTree(backing->bytes, d1);
@@ -264,7 +271,7 @@ REX_TEST_CASE("STFS volume: freed blocks are reused only after a commit",
   auto a = volume->Create(STFSVolume::kRoot, "a", false, 0, 0);
   REQUIRE(a);
   REQUIRE(volume->Write(*a, 0, Pattern(3 * 0x1000, 1)));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d1 = volume->GetDescriptor();
   REQUIRE(volume->Remove(*a));
   auto b = volume->Create(STFSVolume::kRoot, "b", false, 0, 0);
@@ -272,7 +279,7 @@ REX_TEST_CASE("STFS volume: freed blocks are reused only after a commit",
   REQUIRE(volume->Write(*b, 0, Pattern(3 * 0x1000, 2)));
   // a's blocks are still the committed state, so b needed new ones.
   for (u32 block : volume->Get(*b)->blocks) CHECK(block >= d1.total_block_count);
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d2 = volume->GetDescriptor();
   CHECK(d2.free_block_count >= 3u);
   VerifyHashTree(backing->bytes, d2);
@@ -280,7 +287,7 @@ REX_TEST_CASE("STFS volume: freed blocks are reused only after a commit",
   REQUIRE(c);
   REQUIRE(volume->Write(*c, 0, Pattern(0x1000, 3)));
   CHECK(volume->Get(*c)->blocks.front() < d1.total_block_count);  // a freed block, reused
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   VerifyHashTree(backing->bytes, volume->GetDescriptor());
   StrictParse(backing->bytes, volume->GetDescriptor());
 }
@@ -292,7 +299,7 @@ REX_TEST_CASE("STFS volume: discard returns to the committed state", "[filesyste
   REQUIRE(a);
   const auto contents = Pattern(5000, 1);
   REQUIRE(volume->Write(*a, 0, contents));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   REQUIRE(volume->Write(*a, 0, Pattern(5000, 99)));
   REQUIRE(volume->Create(STFSVolume::kRoot, "b", false, 0, 0));
   CHECK(volume->IsDirty());
@@ -314,7 +321,7 @@ REX_TEST_CASE("STFS volume: length changes zero the bytes a file grows over",
   REQUIRE(volume->SetLength(*a, 9000));
   auto bytes = ReadAll(*volume, *a);
   CHECK(std::all_of(bytes.begin() + 100, bytes.end(), [](u8 v) { return v == 0; }));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   VerifyHashTree(backing->bytes, volume->GetDescriptor());
 }
 
@@ -333,7 +340,7 @@ REX_TEST_CASE("STFS volume: names, parents and moves are checked", "[filesystem]
   CHECK_FALSE(volume->Move(*dir, *dir, "loop"));                        // into itself
   REQUIRE(volume->Move(*file, STFSVolume::kRoot, "moved"));
   REQUIRE(volume->Remove(*dir));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   auto reopened = OpenVolume(backing, volume->GetDescriptor());
   CHECK(reopened->Find(STFSVolume::kRoot, "moved"));
   CHECK_FALSE(reopened->Find(STFSVolume::kRoot, "dir"));
@@ -349,11 +356,11 @@ REX_TEST_CASE("STFS volume: a directory keeps its blocks and reports overallocat
     REQUIRE(s);
     slots.push_back(*s);
   }
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   CHECK(volume->GetDescriptor().file_table_block_count == 2);
   CHECK_FALSE(volume->GetDescriptor().flags.bits.directory_overallocated);
   for (int i = 64; i < 70; ++i) REQUIRE(volume->Remove(slots[i]));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   const auto d = volume->GetDescriptor();
   CHECK(d.file_table_block_count == 2);
   CHECK(d.flags.bits.directory_overallocated);
@@ -377,7 +384,7 @@ REX_TEST_CASE("STFS volume: corrupted hash tables are refused", "[filesystem][st
   auto a = volume->Create(STFSVolume::kRoot, "a", false, 0, 0);
   REQUIRE(a);
   REQUIRE(volume->Write(*a, 0, Pattern(100, 1)));
-  REQUIRE(volume->Commit());
+  REQUIRE(CommitAndAcknowledge(*volume));
   auto d = volume->GetDescriptor();
   d.top_hash_table_hash[0] ^= 1;
   CHECK_FALSE(STFSVolume::Open(backing, kHeaderSize, d, false));

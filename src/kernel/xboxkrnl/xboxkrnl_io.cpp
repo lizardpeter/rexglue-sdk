@@ -1204,9 +1204,8 @@ X_STATUS StfsControl(u32 device_object, u32 command, u32 argument) {
       std::memcpy(out->data(), &descriptor, sizeof(descriptor));
       return X_STATUS_SUCCESS;
     }
-    case 4:
-      if (auto discarded = volume->Discard(); !discarded)
-        return ToXStatus(discarded.error(), X_STATUS_UNSUCCESSFUL);
+    case 4:  // XAM wrote the descriptor into the header (81680F64).
+      volume->Acknowledge();
       return X_STATUS_SUCCESS;
   }
   return X_STATUS_INVALID_DEVICE_REQUEST;

@@ -23,7 +23,7 @@ namespace rex::filesystem {
 
 /**
  * Serves the files of an STFSVolume. Every change goes to the volume's working state, which the
- * kernel commits or discards through ISTFSVolume, as retail StfsControlDevice does.
+ * kernel commits through ISTFSVolume, as retail StfsControlDevice does.
  */
 class STFSVolumeProvider final : public Provider, public ISTFSVolume {
   struct Key {};
@@ -42,20 +42,16 @@ class STFSVolumeProvider final : public Provider, public ISTFSVolume {
   [[nodiscard]] VolumeStat GetVolume() const override;
 
   [[nodiscard]] Result<void> Commit() override;
-  [[nodiscard]] Result<void> Discard() override;
+  void Acknowledge() override;
   [[nodiscard]] STFSVolumeDescriptor GetDescriptor() const override;
 
   /** The volume; callers hold the provider mutex. */
   [[nodiscard]] detail::STFSVolume& GetVolumeState() const { return *volume_; }
 
-  /** Counts tree rebuilds; a node from an older tree no longer names a volume entry. */
-  [[nodiscard]] u64 GetGeneration() const { return generation_; }
-
  private:
   void Build();
 
   std::unique_ptr<detail::STFSVolume> volume_;
-  u64 generation_ = 0;
 };
 
 }  // namespace rex::filesystem

@@ -93,9 +93,18 @@ class STFSVolume {
 
   /**
    * Writes all changes: data and directory blocks, then hash tables bottom up, each changed table
-   * to its inactive backing block. Blocks freed since the last commit become reusable afterwards.
+   * to its inactive backing block. Blocks freed since the last commit become reusable after the
+   * next Acknowledge.
    */
   [[nodiscard]] Result<void> Commit();
+
+  /**
+   * Records that the package header now holds the committed descriptor (retail
+   * StfsControlDevice command 4, 800B0324): the blocks and table copies the state before the
+   * commit used become reusable. Until then a commit keeps them intact, so the header's state
+   * stays readable.
+   */
+  void Acknowledge();
 
   /** Drops uncommitted changes and returns to the last committed state. */
   [[nodiscard]] Result<void> Discard();
@@ -115,6 +124,7 @@ class STFSVolume {
     bool secondary = false;  /**< The committed copy is in the secondary backing block. */
     bool committed = false;  /**< Present in the file at its active slot. */
     bool dirty = false;
+    bool moved = false;      /**< Written to its other block since the last acknowledgement. */
   };
 
   STFSVolume(std::shared_ptr<STFSBacking> backing, u64 header_size, bool read_only);
@@ -151,6 +161,7 @@ class STFSVolume {
   std::unordered_map<u32, std::vector<u8>> pending_;   /**< New contents of blocks. */
   std::unordered_set<u32> fresh_;                     /**< Blocks allocated since the commit. */
   std::unordered_set<u32> released_;                  /**< Blocks freed since the commit. */
+  std::unordered_set<u32> retired_;  /**< Freed before the commit; the header may still use them. */
   std::unordered_map<u64, Table> tables_;             /**< Key: level << 32 | table index. */
   STFSVolumeDescriptor committed_descriptor_{};
 };

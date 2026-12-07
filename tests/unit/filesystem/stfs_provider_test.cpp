@@ -120,21 +120,29 @@ REX_TEST_CASE("STFS mount: uncommitted changes are not in the package", "[filesy
   CHECK_FALSE(fixture.GetFileSystem().Stat(Path("lost")));
 }
 
-REX_TEST_CASE("STFS mount: discard rebuilds the tree and retires open files",
+REX_TEST_CASE("STFS mount: the acknowledged state stays readable until the next acknowledgement",
               "[filesystem][stfs_volume]") {
+  auto backing = std::make_shared<MemoryBacking>();
+  STFSVolumeDescriptor durable{};
+  {
+    Fixture fixture;
+    auto volume = MountVolume(fixture, backing);
+    WriteText(fixture, "a", "first");
+    REQUIRE(volume->Commit());
+    durable = volume->GetDescriptor();
+    volume->Acknowledge();
+    // Two commits without an acknowledgement: the header still names the first state.
+    WriteText(fixture, "a", "second");
+    REQUIRE(volume->Commit());
+    WriteText(fixture, "a", "third");
+    WriteText(fixture, "b", "other");
+    REQUIRE(volume->Commit());
+    REQUIRE(fixture.GetFileSystem().Unmount(kDevice));
+  }
   Fixture fixture;
-  auto volume = MountVolume(fixture, std::make_shared<MemoryBacking>());
-  WriteText(fixture, "kept", "one");
-  REQUIRE(volume->Commit());
-  WriteText(fixture, "added", "two");
-  auto held = fixture.Open(Path("added"));
-  REQUIRE(volume->Discard());
-  CHECK_FALSE(fixture.GetFileSystem().Stat(Path("added")));
-  CHECK(ReadText(*fixture.Open(Path("kept")).file) == "one");
-  std::vector<u8> buffer(3);
-  auto stale = held.file->Read(buffer, 0);
-  REQUIRE_FALSE(stale);
-  CHECK(CodeOf(stale.error()) == FileSystemError::kIO);
+  MountVolume(fixture, backing, durable);
+  CHECK(ReadText(*fixture.Open(Path("a")).file) == "first");
+  CHECK_FALSE(fixture.GetFileSystem().Stat(Path("b")));
 }
 
 REX_TEST_CASE("STFS mount: renames replace closed files and keep contents", "[filesystem][stfs_volume]") {

@@ -1742,6 +1742,8 @@ REX_TEST_CASE("metro_io_runtime: an STFS device serves, commits and describes it
     CHECK(c.Kernel("StfsControlDevice",{device,0,0})==0);
     CHECK(c.Kernel("StfsControlDevice",{device,2,0})==0);
     CHECK(c.Kernel("StfsControlDevice",{device,3,descriptor})==0);
+    // XAM writes the descriptor into the header, then acknowledges it (81680F64).
+    CHECK(c.Kernel("StfsControlDevice",{device,4,descriptor})==0);
     CHECK(c.Kernel("StfsControlDevice",{device,1,0})==0);
     CHECK(c.Load8(descriptor)==0x24);
     CHECK(c.Load32(descriptor+0x1C)>=2);  // total blocks: directory and data
