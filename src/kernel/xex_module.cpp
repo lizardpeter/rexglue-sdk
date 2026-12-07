@@ -258,15 +258,24 @@ bool XEXModule::LoadContinue() {
   auto* heap = GetAddressSpace()->LookupHeap(base_address_);
   const u32 page_size = heap->GetPageSize();
   const u32 image_end = static_cast<u32>(std::min<size_t>(pending_image_.size(), GetImageSize()));
-  auto parsed_pe = GetKernelServices()->file_system->ParsePE(
-      std::span<const u8>(pending_image_.data(), image_end));
-  if (!parsed_pe) {
-    REXSYS_FAIL(false, "Failed to load XEX PE headers, {}", parsed_pe.error().GetDescription());
-  }
-  *pe_ = std::move(*parsed_pe);
-  if (pe_->header_size < image_end) {
-    std::memcpy(GetAddressSpace()->TranslateVirtual(base_address_ + pe_->header_size),
-                pending_image_.data() + pe_->header_size, image_end - pe_->header_size);
+  if (filesystem::IsMetroHudSkinResource(*image_,
+          std::span<const u8>(pending_image_.data(), image_end))) {
+    *pe_ = {};
+    std::memcpy(GetAddressSpace()->TranslateVirtual(base_address_),
+                pending_image_.data(), image_end);
+    REXSYS_INFO("METRO_HUD_SKIN resource-only image mapped at {:08X} bytes={}",
+                base_address_, image_end);
+  } else {
+    auto parsed_pe = GetKernelServices()->file_system->ParsePE(
+        std::span<const u8>(pending_image_.data(), image_end));
+    if (!parsed_pe) {
+      REXSYS_FAIL(false, "Failed to load XEX PE headers, {}", parsed_pe.error().GetDescription());
+    }
+    *pe_ = std::move(*parsed_pe);
+    if (pe_->header_size < image_end) {
+      std::memcpy(GetAddressSpace()->TranslateVirtual(base_address_ + pe_->header_size),
+                  pending_image_.data() + pe_->header_size, image_end - pe_->header_size);
+    }
   }
   std::vector<u8>().swap(pending_image_);
   for (auto& section : pe_->sections) {
@@ -360,10 +369,16 @@ bool XEXModule::SetupLibraryImports(std::string_view name,
             *record_slot = variable_ptr;
             REXSYS_DEBUG("Patched variable import {}:{:#x} ({}) -> {:#x}", base_name, ordinal,
                          kernel_export->name, variable_ptr);
+          } else if (base_address_ == 0x92000000 && base_name == "xam" &&
+                     ordinal == 0x03DB && record_addr == 0x92000550 &&
+                     kernel_export->name == "g_XuiAutomation") {
+            *record_slot = 0x81A87F20;
+            REXSYS_DEBUG("Patched verified Metro XAM variable import {}:{:#x} ({}) -> {:#x}",
+                         base_name, ordinal, kernel_export->name, 0x81A87F20);
           } else {
             *record_slot = 0xD000BEEF | (kernel_export->ordinal & 0xFFF) << 16;
-            REXSYS_WARN("Variable import {}:{:#x} ({}) not implemented", base_name, ordinal,
-                        kernel_export->name);
+            REXSYS_WARN("Variable import {}:{:#x} ({}) not implemented", base_name,
+                        ordinal, kernel_export->name);
           }
         }
       }
@@ -385,6 +400,17 @@ bool XEXModule::SetupLibraryImports(std::string_view name,
           import_info.thunk_address;
       REXSYS_DEBUG("Patched function import {}:{:#x} ({}) -> {:#x}", base_name, ordinal,
                    kernel_export->name, import_info.thunk_address);
+    } else if (!kernel_export && base_address_ == 0x92000000 &&
+               base_name == "xam" &&
+        ((ordinal == 0x0546 && import_info.value_address == 0x92000BC4 && import_info.thunk_address == 0x9293C8BC) ||
+         (ordinal == 0x0547 && import_info.value_address == 0x92000BCC && import_info.thunk_address == 0x9293C89C) ||
+         (ordinal == 0x0548 && import_info.value_address == 0x92000BC8 && import_info.thunk_address == 0x9293C8AC) ||
+         (ordinal == 0x0549 && import_info.value_address == 0x92000BD0 && import_info.thunk_address == 0x9293C88C) ||
+         (ordinal == 0x054B && import_info.value_address == 0x920005D0 && import_info.thunk_address == 0x9293CE6C))) {
+      *GetAddressSpace()->TranslateVirtual<be_u32*>(import_info.value_address) =
+          import_info.thunk_address;
+      REXSYS_DEBUG("Patched verified Metro XAM function import {:#x} -> {:#x}",
+                   ordinal, import_info.thunk_address);
     }
   }
   std::ranges::sort(ordinals);

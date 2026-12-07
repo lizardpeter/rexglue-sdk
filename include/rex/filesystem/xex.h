@@ -181,4 +181,45 @@ class IXEXImage {
   virtual const void* FindOptHeader(kernel::XEXHeaderKey key) const = 0;
 };
 
+
+// Exact original 17559 HUD skin layout. Normal compressed-block verification
+// still applies; no entry point, imports, exports or code pages are accepted.
+inline bool IsMetroHudSkinResource(const IXEXImage& xex, std::span<const u8> bytes) {
+  using namespace rex::kernel;
+  constexpr u32 base = 0x90F90000, size = 233472;
+  const auto& sec = xex.GetSecurity();
+  const auto header = xex.GetHeaderBytes();
+  if (xex.IsPatch() || sec.load_address != base || sec.image_size != size ||
+      xex.GetImageSize() != size || bytes.size() != size || header.size() != 4096 ||
+      sec.export_table || !xex.GetImports().empty() ||
+      xex.GetOptHeaderValue(kXEXHeaderEntryPoint).value_or(0) ||
+      xex.GetOptHeaderValue(kXEXHeaderImageBaseAddress).value_or(base) != base ||
+      xex.GetOptHeader<XEXOptDataDirectory>(kXEXHeaderExportsByName))
+    return false;
+  // The original image audit recovered four read-only 4 KiB page runs.
+  constexpr u32 page_counts[] = {16,16,16,9};
+  if (sec.pages.size()!=4 || !(sec.image_flags & kXEXImagePageSize4KB)) return false;
+  for (size_t i=0;i<4;++i)
+    if (sec.pages[i].type != kXEXSectionReadOnlyData ||
+        sec.pages[i].page_count != page_counts[i]) return false;
+  const auto* format = xex.GetOptHeader<XEXOptFileFormatInfo>(kXEXHeaderFileFormatInfo);
+  const auto* info = xex.GetOptHeader<XEXOptResourceInfo>(kXEXHeaderResourceInfo);
+  if (!format || reinterpret_cast<const u8*>(format) != header.data()+704 ||
+      static_cast<u16>(format->encryption_type) != kXEXEncryptionNone ||
+      static_cast<u16>(format->compression_type) != kXEXCompressionNormal ||
+      !info || reinterpret_cast<const u8*>(info) != header.data()+668 ||
+      static_cast<u32>(info->size) != 36)
+    return false;
+  constexpr u8 expected[] = {
+    's','k','i','n',0,0,0,0, 0x90,0xF9,0x00,0x00, 0x00,0x01,0x28,0x4B,
+    'x','a','m',0,0,0,0,0, 0x90,0xFA,0x28,0x80, 0x00,0x02,0x61,0xA5
+  };
+  for (size_t i=0;i<sizeof(expected);++i)
+    if (header[672+i]!=expected[i]) return false;
+  for (const size_t off : {size_t{0},size_t{0x12880}})
+    if (bytes[off]!='X' || bytes[off+1]!='U' || bytes[off+2]!='I' || bytes[off+3]!='Z')
+      return false;
+  return true;
+}
+
 }  // namespace rex::filesystem

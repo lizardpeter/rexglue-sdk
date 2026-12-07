@@ -331,7 +331,7 @@ Result<void> XEXImage::Decode(std::span<const u8> file, std::span<u8> image) {
     std::ranges::fill(image, u8{0});
     session_key_ = DecryptKey(MasterKey(key), security_.aes_key);
     auto decoded = DecodeWith(*format, data, image);
-    if (decoded && IsExecutable(image)) {
+    if (decoded && (IsExecutable(image) || IsMetroHudSkinResource(*this, image))) {
       key_ = key;
       return Ok();
     }
