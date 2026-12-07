@@ -12,6 +12,7 @@
 
 #pragma once
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <rex/platform/sync.h>
@@ -373,6 +374,36 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   std::atomic<u32> fiber_count{0}; /**< Fibers created, for unique IDs. */
   std::atomic<u32> audio_submit_logs{0};
   u32 retail_xam_hmodule = 0;
+  std::atomic<u32> metro_xam_graphics_callback{0};
+  struct MetroSystemBuffers {
+    std::mutex mutex;
+    std::array<std::array<std::byte,0x94>,3> records{};
+    std::array<std::optional<std::array<u32,6>>,3> scanouts{};
+    std::array<u32,3> markers{1,1,1};
+    u32 read = 0, write = 0, taken = 0, published = 0, sequence = 1, gpu_address = 0;
+
+    // The caller holds mutex while taking or publishing a record.
+    u32 Take(std::byte* output) {
+      if (taken != published) {
+        read = (read+1)%3;
+        ++taken;
+      }
+      sequence += 2;
+      markers[read] = sequence;
+      std::copy(records[read].begin(), records[read].end(), output);
+      return sequence;
+    }
+
+    void Reset() {
+      std::lock_guard lock(mutex);
+      records = {};
+      scanouts = {};
+      markers = {1,1,1};
+      read = write = taken = published = gpu_address = 0;
+      sequence = 1;
+    }
+  } metro_system_buffers;
+
   // Device context ownership belongs to the attached title, not the host process.
   rex::hid::IInputSystem* hosted_pad_input = nullptr;
   std::atomic<u32> hosted_pad_binding_callback{0};

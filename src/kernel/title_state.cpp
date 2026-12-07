@@ -420,6 +420,8 @@ void TitleState::DetachSystems() {
   if (xam_) {
     xam_->DetachSystems();
   }
+  metro_xam_graphics_callback.store(0,std::memory_order_release);
+  metro_system_buffers.Reset();
   ResetHostedPadBindings();
   attached_ = false;
 }
@@ -436,6 +438,8 @@ void TitleState::Shutdown() {
     return;
   }
   StopThreads();
+  metro_xam_graphics_callback.store(0,std::memory_order_release);
+  metro_system_buffers.Reset();
   retail_xam_hmodule = 0;
   DetachSystems();
   DestroySubsystems();
