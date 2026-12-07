@@ -313,6 +313,9 @@ Result<InputSystem::PadReading> InputSystem::State::ReadUserLocked(u32 user) {
     last_state[user] = state;
     last_signature[user] = signature;
   }
+  // Every observed state feeds the keystroke queue, so a press seen only by a state read still
+  // reaches keystroke readers.
+  synth[user].Observe(state, Clock::GetGuestUptimeMillis());
   return InputSystem::PadReading{packet[user], state};
 }
 

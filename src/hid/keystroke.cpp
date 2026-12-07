@@ -102,12 +102,22 @@ rex::hid::PadKeystroke MakeKeystroke(VirtualKey key, u16 flags) {
 
 }  // namespace
 
-Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& state, u32 now_ms) {
+void KeystrokeSynth::Push(const rex::hid::PadKeystroke& keystroke) {
+  if (queue_size_ == kMaxQueued) {
+    queue_head_ = (queue_head_ + 1) % kMaxQueued;
+    --queue_size_;
+  }
+  queue_[(queue_head_ + queue_size_) % kMaxQueued] = keystroke;
+  ++queue_size_;
+}
+
+void KeystrokeSynth::Observe(const rex::hid::PadState& state, u32 now_ms) {
   const u64 current = static_cast<u64>(state.buttons) | AnalogToKeyfield(state);
-
-  // Process physical transitions before emitting synthetic repeats.
   const u64 changed = current ^ held_;
-
+  if (!changed) {
+    return;
+  }
+  // Releases before presses, each in bit order, as the previous single-step synthesizer emitted.
   for (bool clear_pass : {true, false}) {
     for (u32 i = 0; i < kKeyForBit.size(); ++i) {
       const u64 bit = u64{1} << i;
@@ -117,27 +127,36 @@ Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& st
       const bool pressed = (current & bit) != 0;
       if (clear_pass && !pressed) {
         held_ &= ~bit;
-        if (repeat_index_==i) repeat_=Repeat::kIdle;
-        return MakeKeystroke(kKeyForBit[i], kKeystrokeKeyUp);
-      }
-      if (!clear_pass && pressed) {
+        if (repeat_index_ == i) repeat_ = Repeat::kIdle;
+        Push(MakeKeystroke(kKeyForBit[i], kKeystrokeKeyUp));
+      } else if (!clear_pass && pressed) {
         held_ |= bit;
         repeat_ = Repeat::kWaiting;
         repeat_index_ = i;
         repeat_time_ = now_ms;
-        return MakeKeystroke(kKeyForBit[i], kKeystrokeKeyDown);
+        Push(MakeKeystroke(kKeyForBit[i], kKeystrokeKeyDown));
       }
     }
   }
+}
+
+Result<rex::hid::PadKeystroke> KeystrokeSynth::Next(const rex::hid::PadState& state, u32 now_ms) {
+  Observe(state, now_ms);
+  if (queue_size_) {
+    const rex::hid::PadKeystroke keystroke = queue_[queue_head_];
+    queue_head_ = (queue_head_ + 1) % kMaxQueued;
+    --queue_size_;
+    return keystroke;
+  }
   // Only a currently held key may repeat. Unsigned elapsed subtraction
   // preserves the interval across a 32-bit millisecond clock rollover.
-  if (repeat_!=Repeat::kIdle && (current&(u64{1}<<repeat_index_))) {
-    const u32 elapsed=now_ms-repeat_time_;
-    const u32 interval=repeat_==Repeat::kWaiting?kRepeatDelayMs:kRepeatRateMs;
-    if (elapsed>=interval) {
-      repeat_=Repeat::kRepeating;
-      repeat_time_=now_ms;
-      return MakeKeystroke(kKeyForBit[repeat_index_],kKeystrokeKeyDown|kKeystrokeRepeat);
+  if (repeat_ != Repeat::kIdle && (held_ & (u64{1} << repeat_index_))) {
+    const u32 elapsed = now_ms - repeat_time_;
+    const u32 interval = repeat_ == Repeat::kWaiting ? kRepeatDelayMs : kRepeatRateMs;
+    if (elapsed >= interval) {
+      repeat_ = Repeat::kRepeating;
+      repeat_time_ = now_ms;
+      return MakeKeystroke(kKeyForBit[repeat_index_], kKeystrokeKeyDown | kKeystrokeRepeat);
     }
   }
   return Err<rex::hid::PadKeystroke>(ErrorCategory::kNotFound, "no keystroke is waiting");

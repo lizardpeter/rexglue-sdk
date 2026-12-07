@@ -647,6 +647,58 @@ REX_TEST_CASE("metro_input_bridge: keystroke repeat timing survives guest clock 
   REQUIRE(key);CHECK(key->flags==rex::hid::detail::kKeystrokeKeyUp);
   CHECK_FALSE(synth.Next(pad,start+1000u));
 }
+REX_TEST_CASE("metro_input_bridge: a press observed between keystroke reads is not lost",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::hid;
+  detail::KeystrokeSynth synth;
+  PadState pad{};
+  pad.buttons=kPadStart;
+  synth.Observe(pad,100);  // a state read sees Start held
+  pad.buttons=0;           // released before any keystroke read
+  auto key=synth.Next(pad,120);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadStart));
+  CHECK(key->flags==rex::hid::detail::kKeystrokeKeyDown);
+  key=synth.Next(pad,121);
+  REQUIRE(key);CHECK(key->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadStart));
+  CHECK(key->flags==rex::hid::detail::kKeystrokeKeyUp);
+  CHECK_FALSE(synth.Next(pad,1000));  // no repeat for a released key
+}
+REX_TEST_CASE("metro_input_bridge: the keystroke queue keeps the newest transitions",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::hid;
+  detail::KeystrokeSynth synth;
+  PadState pad{};
+  // 20 taps of A queue 40 transitions; only the newest 16 remain, oldest first.
+  for (u32 i=0;i<20;++i) {
+    pad.buttons=kPadA;synth.Observe(pad,i*10);
+    pad.buttons=0;synth.Observe(pad,i*10+5);
+  }
+  size_t count=0;u16 first_flags=0;
+  while (auto key=synth.Next(pad,1000)) {
+    if (!count) first_flags=key->flags;
+    ++count;
+  }
+  CHECK(count==rex::hid::detail::KeystrokeSynth::kMaxQueued);
+  CHECK(first_flags==rex::hid::detail::kKeystrokeKeyDown);
+}
+REX_TEST_CASE("metro_input_bridge: a state read feeds the keystroke queue",
+              "[kernel][input][metro_input_bridge]") {
+  using namespace rex::test_input;
+  using namespace rex::hid;
+  Run("fake_a",[](IInputSystem& input) {
+    g_fake[0].devices={MakePad(2,1)};
+    g_fake[0].states[2]=Buttons(kPadStart);
+    REQUIRE(input.GetState(1));      // the guest samples Start held
+    g_fake[0].states[2]=Buttons(0);  // and the button is released
+    auto stroke=input.GetKeystroke(1,KeystrokeSource::kPad);
+    REQUIRE(stroke);
+    CHECK(stroke->virtual_key==static_cast<u16>(rex::VirtualKey::kXInputPadStart));
+    CHECK(stroke->flags==rex::hid::detail::kKeystrokeKeyDown);
+    stroke=input.GetKeystroke(1,KeystrokeSource::kPad);
+    REQUIRE(stroke);CHECK(stroke->flags==rex::hid::detail::kKeystrokeKeyUp);
+  });
+  g_fake={};
+}
 REX_TEST_CASE("metro_input_bridge: reconnecting a controller starts a fresh keystroke state",
               "[kernel][input][metro_input_bridge]") {
   using namespace rex::test_input;

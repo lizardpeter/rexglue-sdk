@@ -122,11 +122,27 @@ void AssignOrdinals(const std::vector<Device>& previous, std::vector<Device>& se
 std::array<std::vector<DeviceKey>, kMaxUsers> AssignUsers(const std::vector<Device>& devices,
                                                           bool shared);
 
-/** Makes the keystrokes of one user from the sequence of pad states it reads. */
+/**
+ * Makes the keystrokes of one user from the sequence of pad states the input system observes.
+ *
+ * Every observed state queues its transitions, like the console's input driver queues a keystroke
+ * for each report. A press and release that both happen between two keystroke reads therefore
+ * still produce a key-down and a key-up, as long as some read observed the pressed state.
+ */
 class KeystrokeSynth {
  public:
+  /** The most transitions kept; the oldest is dropped when a new one arrives. */
+  static constexpr size_t kMaxQueued = 16;
+
   /**
-   * Takes the next keystroke for a state.
+   * Queues the transitions from the last observed state to this one.
+   *
+   * @param now_ms A millisecond clock.
+   */
+  void Observe(const rex::hid::PadState& state, u32 now_ms);
+
+  /**
+   * Observes a state, then takes the next queued keystroke or a repeat of the held key.
    *
    * @param now_ms A millisecond clock.
    * @return The keystroke without its user, or kNotFound.
@@ -139,6 +155,10 @@ class KeystrokeSynth {
   Repeat repeat_ = Repeat::kIdle;
   u32 repeat_index_ = 0;
   u32 repeat_time_ = 0;
+  std::array<rex::hid::PadKeystroke, kMaxQueued> queue_{};
+  size_t queue_head_ = 0;
+  size_t queue_size_ = 0;
+  void Push(const rex::hid::PadKeystroke& keystroke);
 };
 
 /** The pad that answers when nothing else does. */
