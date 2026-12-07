@@ -626,6 +626,7 @@ std::string FunctionNode::EmitCpp(const EmitContext& ctx) const {
         }
 
         Disassemble(data, 4, block_base, insn);
+        EmitPrintln(body, "\t// METRO_GUEST_PC {:08X}", block_base);
 
         ppc_insn next_insn;
         const u32 next_address = block_base + 4;
