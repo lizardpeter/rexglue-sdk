@@ -273,6 +273,12 @@ void CommandProcessor::WorkerThreadMain() {
   while (worker_running_) {
     RunPendingFns();
 
+    if (primary_faulted_) {
+      // Keep the worker alive for shutdown and explicit ring reprogramming,
+      // but do not repeatedly execute a partially consumed command stream.
+      rex::platform::Wait(write_ptr_index_event_.get(), true, std::chrono::milliseconds(5));
+      continue;
+    }
     u32 write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
@@ -291,7 +297,10 @@ void CommandProcessor::WorkerThreadMain() {
     }
     REX_ASSERT(read_ptr_index_ != write_ptr_index);
 
-    read_ptr_index_ = ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+    const auto completed_index=ExecutePrimaryBuffer(read_ptr_index_, write_ptr_index);
+    if (!worker_running_) break;
+    if (primary_faulted_) continue;
+    read_ptr_index_=completed_index;
 
     if (read_ptr_writeback_ptr_) {
       StoreReleaseHost(physical_memory_, read_ptr_writeback_ptr_, read_ptr_index_);
@@ -309,17 +318,49 @@ bool CommandProcessor::SetupContext() {
 void CommandProcessor::ShutdownContext() {}
 
 void CommandProcessor::InitializeRingBuffer(u32 ptr, u32 size_log2) {
-  CallInThreadNoWait([this, ptr, size_log2]() {
-    read_ptr_index_ = 0;
-    primary_buffer_ptr_ = ptr;
-    primary_buffer_size_ = static_cast<u32>(1) << (size_log2 + 3);
+  // Reprogramming the primary ring starts a new hardware queue. The old
+  // read/write indices and its writeback address belong to the old queue.
+  // Serialize initialization before the producer can publish new WPTR.
+  CallInThreadAndWait([this, ptr, size_log2]() {
+    const auto old_write=write_ptr_index_.load();
+    REXGPU_INFO("METRO_GPU ring_init old_base={:08X} old_size={:08X} old_read={:08X} old_write={:08X} old_writeback={:08X} new_base={:08X} size_log2={}",
+                primary_buffer_ptr_,primary_buffer_size_,read_ptr_index_,old_write,
+                read_ptr_writeback_ptr_,ptr,size_log2);
+    if (primary_buffer_size_ && read_ptr_index_!=old_write && old_write!=0xBAADF00D)
+      REXGPU_WARN("METRO_GPU explicit ring reinitialization with outstanding old commands");
+    primary_faulted_=false;
+    read_ptr_index_=0;
+    write_ptr_index_.store(0);
+    read_ptr_writeback_ptr_=0;
+    read_ptr_update_freq_=0;
+    primary_buffer_ptr_=ptr;
+    if (size_log2>26 || (ptr&3u) ||
+        (u64{1}<<(size_log2+3))>u64{kPhysicalAddressMask}+1-(ptr&kPhysicalAddressMask)) {
+      primary_buffer_size_=0;
+      primary_faulted_=true;
+      REXGPU_ERROR("METRO_GPU invalid ring extent base={:08X} size_log2={}",ptr,size_log2);
+      return;
+    }
+    primary_buffer_size_=static_cast<u32>(1) << (size_log2+3);
   });
 }
 
 void CommandProcessor::EnableReadPointerWriteBack(u32 ptr, u32 block_size_log2) {
-  CallInThreadNoWait([this, ptr, block_size_log2]() {
-    read_ptr_writeback_ptr_ = ptr;
-    read_ptr_update_freq_ = static_cast<u32>(1) << block_size_log2 >> 2;
+  CallInThreadAndWait([this, ptr, block_size_log2]() {
+    read_ptr_writeback_ptr_=0;
+    read_ptr_update_freq_=0;
+    if (ptr) {
+      if ((ptr&3u) || block_size_log2>31 ||
+          !GetPhysicalForWrite(physical_memory_,ptr,sizeof(u32))) {
+        REXGPU_ERROR("METRO_GPU invalid writeback address={:08X} size_log2={}",ptr,block_size_log2);
+        return;
+      }
+      read_ptr_writeback_ptr_=ptr;
+      read_ptr_update_freq_=static_cast<u32>(1)<<block_size_log2>>2;
+      StoreReleaseHost(physical_memory_,ptr,read_ptr_index_);
+    }
+    REXGPU_INFO("METRO_GPU ring_writeback base={:08X} address={:08X} read={:08X}",
+                primary_buffer_ptr_,ptr,read_ptr_index_);
   });
 }
 
@@ -584,57 +625,103 @@ void CommandProcessor::ReturnFromWait() {}
 u32 CommandProcessor::ExecutePrimaryBuffer(u32 read_index, u32 write_index) {
   REX_PROFILE_SCOPE("gpu");
 
+  if (!primary_buffer_size_ || read_index>=primary_buffer_size_/sizeof(u32) ||
+      write_index>=primary_buffer_size_/sizeof(u32)) {
+    primary_faulted_=true;
+    REXGPU_ERROR("METRO_GPU invalid ring indices read={} write={} bytes={}",
+                 read_index,write_index,primary_buffer_size_);
+    return read_index;
+  }
   u8* primary_buffer =
       GetPhysicalForWrite(physical_memory_, primary_buffer_ptr_, primary_buffer_size_);
   if (!primary_buffer) {
     REXGPU_ERROR("primary ring buffer is outside physical memory");
-    return write_index;
+    primary_faulted_=true;
+    return read_index;
   }
   memory::RingBuffer reader(primary_buffer, primary_buffer_size_);
   reader.SetReadOffset(read_index * sizeof(u32));
   reader.SetWriteOffset(write_index * sizeof(u32));
   do {
+    if (!worker_running_) break;
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        REXGPU_INFO("METRO_GPU packet_stream_cancelled during shutdown");
+        break;
+      }
       REXGPU_ERROR("primary ring buffer failed to execute a packet");
-      REX_ASSERT_ALWAYS();
-      break;
+      REXGPU_ERROR("METRO_GPU ring_fault base={:08X} size={:08X} read={:08X} write={:08X} packet_end={:08X} bytes_left={:08X} writeback={:08X}",
+                   primary_buffer_ptr_,primary_buffer_size_,read_index,write_index,
+                   reader.GetReadOffset(),reader.GetReadCount(),read_ptr_writeback_ptr_);
+      primary_faulted_=true;
+      return read_index;
     }
   } while (reader.GetReadCount());
 
+  if (!worker_running_) return read_index;
   OnPrimaryBufferEnd();
 
   return write_index;
 }
 
-void CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+bool CommandProcessor::ExecuteIndirectBuffer(u32 ptr, u32 count) {
+  if (!count) return true;
+  // The PM4 indirect size field is 20 bits; reject invalid callers before
+  // multiplying the count or creating a zero-capacity RingBuffer.
+  if (count>0xFFFFF || (ptr&3u) ||
+      u64{count}*sizeof(u32)>u64{kPhysicalAddressMask}+1-(ptr&kPhysicalAddressMask))
+    return false;
+  // This is a host recursion guard, not an asserted retail depth limit.
+  // Compare canonical addresses so mirrored aliases cannot hide cycles.
+  const u64 key=(u64{ptr&kPhysicalAddressMask}<<32)|count;
+  if (indirect_depth_>=indirect_stack_.size() ||
+      std::find(indirect_stack_.begin(),indirect_stack_.begin()+indirect_depth_,key)
+          !=indirect_stack_.begin()+indirect_depth_) {
+    REXGPU_ERROR("METRO_GPU recursive or excessively nested indirect buffer");
+    return false;
+  }
+  indirect_stack_[indirect_depth_++]=key;
+  rex::ScopeGuard pop_indirect([this]{ --indirect_depth_; });
   REX_PROFILE_SCOPE("gpu");
 
   u8* indirect_buffer = GetPhysicalForWrite(physical_memory_, ptr, count * sizeof(u32));
   if (!indirect_buffer) {
     REXGPU_ERROR("indirect buffer is outside physical memory");
-    return;
+    return false;
   }
   memory::RingBuffer reader(indirect_buffer, count * sizeof(u32));
-  reader.SetWriteOffset(count * sizeof(u32));
+  reader.SetFullReadRange();
   do {
+    if (!worker_running_) break;
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        REXGPU_INFO("METRO_GPU packet_stream_cancelled during shutdown");
+        break;
+      }
       REXGPU_ERROR("indirect buffer failed to execute a packet");
-      REX_ASSERT_ALWAYS();
-      break;
+      return false;
     }
   } while (reader.GetReadCount());
+  return worker_running_;
 }
 
 void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
+  if (!count || count>0xFFFFF || (ptr&3u) ||
+      u64{count}*sizeof(u32)>u64{kPhysicalAddressMask}+1-(ptr&kPhysicalAddressMask)) return;
   u8* packet_buffer = GetPhysicalForWrite(physical_memory_, ptr, count * sizeof(u32));
   if (!packet_buffer) {
     REXGPU_ERROR("ExecutePacket buffer is outside physical memory");
     return;
   }
   memory::RingBuffer reader(packet_buffer, count * sizeof(u32));
-  reader.SetWriteOffset(count * sizeof(u32));
+  reader.SetFullReadRange();
   do {
+    if (!worker_running_) break;
     if (!ExecutePacket(&reader)) {
+      if (!worker_running_) {
+        REXGPU_INFO("METRO_GPU packet_stream_cancelled during shutdown");
+        break;
+      }
       REXGPU_ERROR("ExecutePacket failed to execute a packet");
       REX_ASSERT_ALWAYS();
       break;
@@ -643,6 +730,7 @@ void CommandProcessor::ExecutePacket(u32 ptr, u32 count) {
 }
 
 bool CommandProcessor::ExecutePacket(memory::RingBuffer* reader) {
+  if (reader->GetReadCount()<sizeof(u32)) return false;
   const u32 packet = reader->ReadAndSwap<u32>();
   const u32 packet_type = packet >> 30;
   if (packet == 0) {
@@ -687,6 +775,8 @@ bool CommandProcessor::ExecutePacketType0(memory::RingBuffer* reader, u32 packet
 }
 
 bool CommandProcessor::ExecutePacketType1(memory::RingBuffer* reader, u32 packet) {
+  if (reader->GetReadCount()<2*sizeof(u32))
+    REXGPU_FAIL(false,"Truncated PM4 type-1 packet");
   u32 reg_index_1 = packet & 0x7FF;
   u32 reg_index_2 = (packet >> 11) & 0x7FF;
   u32 reg_data_1 = reader->ReadAndSwap<u32>();
@@ -707,8 +797,8 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
   auto data_start_offset = reader->GetReadOffset();
 
   if (reader->GetReadCount() < count * sizeof(u32)) {
-    REXGPU_FAIL(false, "ExecutePacketType3 overflow (read count {:08X}, packet count {:08X})",
-                reader->GetReadCount(), count * sizeof(u32));
+    REXGPU_FAIL(false, "ExecutePacketType3 overflow (read count {:08X}, packet count {:08X}, header {:08X}, opcode {:02X}, data offset {:08X})",
+                reader->GetReadCount(), count * sizeof(u32),packet,opcode,data_start_offset);
   }
 
   if (packet & 1) {
@@ -718,6 +808,35 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
       return true;
     }
   }
+
+  u32 required_count=0;
+  switch (opcode) {
+    case PM4_INTERRUPT:
+    case PM4_INVALIDATE_STATE:
+    case PM4_VIZ_QUERY:
+    case PM4_SET_BIN_MASK_LO:
+    case PM4_SET_BIN_MASK_HI:
+    case PM4_SET_BIN_SELECT_LO:
+    case PM4_SET_BIN_SELECT_HI:
+    case PM4_CONTEXT_UPDATE:
+    case PM4_WAIT_FOR_IDLE: required_count=1; break;
+    case PM4_REG_TO_MEM:
+    case PM4_EVENT_WRITE_EXT:
+    case PM4_IM_LOAD:
+    case PM4_SET_BIN_MASK:
+    case PM4_SET_BIN_SELECT: required_count=2; break;
+    case PM4_REG_RMW:
+    case PM4_EVENT_WRITE_SHD:
+    case PM4_LOAD_ALU_CONSTANT: required_count=3; break;
+    case PM4_WAIT_REG_MEM: required_count=5; break;
+    case PM4_COND_WRITE: required_count=6; break;
+    default: break;
+  }
+  if (required_count && count!=required_count)
+    REXGPU_FAIL(false,"Invalid fixed PM4 payload opcode {:02X} words {} expected {}",opcode,count,required_count);
+  if ((opcode==PM4_XE_SWAP && count<4) ||
+      (opcode==PM4_IM_LOAD_IMMEDIATE && count<2))
+    REXGPU_FAIL(false,"Truncated PM4 payload opcode {:02X} words {}",opcode,count);
 
   bool result = false;
   switch (opcode) {
@@ -852,8 +971,9 @@ bool CommandProcessor::ExecutePacketType3(memory::RingBuffer* reader, u32 packet
       break;
   }
 
-  REX_ASSERT(reader->GetReadOffset() ==
-             (data_start_offset + (count * sizeof(u32))) % reader->GetCapacity());
+  if (result && reader->GetReadOffset()!=
+       (data_start_offset+(count*sizeof(u32)))%reader->GetCapacity())
+    REXGPU_FAIL(false,"PM4 handler consumed wrong payload size opcode {:02X} words {}",opcode,count);
   return result;
 }
 
@@ -928,12 +1048,11 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
 bool CommandProcessor::ExecutePacketType3_INDIRECT_BUFFER(memory::RingBuffer* reader,
                                                           [[maybe_unused]] u32 packet,
                                                           [[maybe_unused]] u32 count) {
+  if (count!=2) REXGPU_FAIL(false,"Invalid PM4 indirect packet count {}",count);
   u32 list_ptr = CPUToGPU(reader->ReadAndSwap<u32>());
   u32 list_length = reader->ReadAndSwap<u32>();
-  REX_ASSERT((list_length & ~0xFFFFF) == 0);
-  list_length &= 0xFFFFF;
-  ExecuteIndirectBuffer(GPUToCPU(list_ptr), list_length);
-  return true;
+  if (list_length & ~0xFFFFF) REXGPU_FAIL(false,"Invalid PM4 indirect length {}",list_length);
+  return ExecuteIndirectBuffer(GPUToCPU(list_ptr),list_length);
 }
 
 bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reader,
@@ -1485,12 +1604,23 @@ bool CommandProcessor::ExecutePacketType3_IM_LOAD_IMMEDIATE(memory::RingBuffer* 
   u32 start_size = dword1;
   u32 start = start_size >> 16;
   u32 size_dwords = start_size & 0xFFFF;
-  REX_ASSERT(start == 0);
-  REX_ASSERT(reader->GetReadCount() >= size_dwords * 4);
-  REX_ASSERT(count - 2 >= size_dwords);
-  auto shader = LoadShader(shader_type, static_cast<u32>(reader->GetReadPtr()),
-                           reinterpret_cast<u32*>(reader->GetBuffer() + reader->GetReadOffset()),
-                           size_dwords);
+  if (start!=0 || size_dwords!=count-2 ||
+      reader->GetReadCount()<size_dwords*sizeof(u32) ||
+      (shader_type!=xenos::ShaderType::kVertex && shader_type!=xenos::ShaderType::kPixel))
+    REXGPU_FAIL(false,"Invalid immediate shader payload");
+  const auto shader_address=static_cast<u32>(reader->GetReadPtr());
+  const auto byte_count=size_dwords*sizeof(u32);
+  const u32* shader_words=reinterpret_cast<const u32*>(reader->GetBuffer()+reader->GetReadOffset());
+  std::vector<u32> wrapped;
+  if (byte_count>reader->GetCapacity()-reader->GetReadOffset()) {
+    wrapped.resize(size_dwords);
+    const auto range=reader->BeginRead(byte_count);
+    std::memcpy(wrapped.data(),range.first,range.first_length);
+    std::memcpy(reinterpret_cast<u8*>(wrapped.data())+range.first_length,
+                range.second,range.second_length);
+    shader_words=wrapped.data();
+  }
+  auto shader=LoadShader(shader_type,shader_address,shader_words,size_dwords);
   switch (shader_type) {
     case xenos::ShaderType::kVertex:
       active_vertex_shader_ = shader;

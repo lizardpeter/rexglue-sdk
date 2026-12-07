@@ -86,6 +86,8 @@ class REX_GPU_XENOS_API SharedMemory : public rex::NonCopyable, public IPhysical
    */
   bool RequestRanges(const std::pair<u32, u32>* ranges, size_t count);
   bool RequestRange(u32 start, u32 length);
+  // A fetch descriptor may still match while its underlying pages are stale.
+  bool IsRangeValid(u32 start,u32 length) const;
 
   /**
    * Marks the range as modified by the CPU and invalidates GPU written pages inside it. Unless

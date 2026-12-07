@@ -13,6 +13,8 @@
 #include <array>
 #include <bit>
 #include <cstdint>
+#include <cstdlib>
+#include <set>
 #include <cstring>
 #include <iterator>
 #include <mutex>
@@ -2178,6 +2180,7 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
       &frontbuffer_width_unscaled, &frontbuffer_height_unscaled, &swap_source_needs_rb_swap);
   if (swap_texture_view == VK_NULL_HANDLE) {
     REXGPU_ERROR("XELOG_GPU PRESENT: swap_texture_view=NULL");
+    EndSubmission(true);
     return;
   }
   // Swap textures may be allocation padded, so the swap packet frontbuffer region is preferred.
@@ -2747,9 +2750,8 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
                                  gpu::vulkan::VulkanPresenter::kGuestOutputInternalLayout);
         }
 
-        // Everything submits before the image returns to the presenter, release barrier included.
-        EndSubmission(true);
-        return true;
+        // Do not publish an image whose GPU submission failed.
+        return EndSubmission(true);
       });
 
   // The frame ends even without presenting, otherwise per frame resources leak.
@@ -3616,7 +3618,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   u32 used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-  texture_cache_->RequestTextures(used_texture_mask);
+  if (!texture_cache_->RequestTextures(used_texture_mask)) return draw_fail("texture_upload");
 
   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
@@ -3694,6 +3696,45 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
 
   UpdateDynamicState(viewport_info, primitive_polygonal, normalized_depth_control);
 
+  // This is after guest scissor conversion, before the actual draw.
+  // Keep a bounded census of distinct draw states intersecting the top UI band.
+  static const bool metro_clip_trace = [] {
+    const char* v = std::getenv("X360_METRO_TEXT_CLIP_TRACE");
+    return v && v[0] == '1' && !v[1];
+  }();
+  if (metro_clip_trace && draw_resolution_scale_x == 1 && draw_resolution_scale_y == 1) {
+    draw_state::Scissor clip;
+    draw_state::GetScissor(regs, clip);
+    if (clip.offset[1] < 180 && clip.offset[1] + clip.extent[1] > 80) {
+      const auto wt = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_TL>().value;
+      const auto wb = regs.Get<xenos::reg::PA_SC_WINDOW_SCISSOR_BR>().value;
+      const auto st = regs.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_TL>().value;
+      const auto sb = regs.Get<xenos::reg::PA_SC_SCREEN_SCISSOR_BR>().value;
+      const auto wo = regs.Get<xenos::reg::PA_SC_WINDOW_OFFSET>().value;
+      const auto vs = vertex_shader->GetUcodeDataHash();
+      const u64 ps = pixel_shader ? pixel_shader->GetUcodeDataHash() : 0;
+      const auto cl = regs.Get<xenos::reg::PA_CL_CLIP_CNTL>();
+      const auto vertex_kill = vertex_shader->GetWritesPointSizeEdgeFlagKillVertex();
+      const auto key = std::array<u64, 20>{
+        vs, ps, index_count, static_cast<u32>(prim_type), wt, wb, st, sb, wo,
+        clip.offset[0], clip.offset[1], clip.extent[0], clip.extent[1],
+        viewport_info.xy_offset[0], viewport_info.xy_offset[1],
+        viewport_info.xy_extent[0], viewport_info.xy_extent[1],
+        regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch, cl.value, vertex_kill};
+      static thread_local std::set<std::array<u64, 20>> seen;
+      if (seen.size() < 512 && seen.insert(key).second) {
+        REXGPU_INFO("METRO_TEXT_CLIP seq={} vs={:016X} ps={:016X} indices={} prim={} window_tl={:08X} window_br={:08X} screen_tl={:08X} screen_br={:08X} window_offset={:08X} x={} y={} w={} h={} viewport_x={} viewport_y={} viewport_w={} viewport_h={} pitch={} clip_control={:08X} user_clip_mask={} cull_only={} clip_disabled={} vertex_kill_or={} shader_point_edge_kill={}",
+          seen.size(), vs, ps, index_count, static_cast<u32>(prim_type), wt, wb, st, sb, wo,
+          clip.offset[0], clip.offset[1], clip.extent[0], clip.extent[1],
+          viewport_info.xy_offset[0], viewport_info.xy_offset[1],
+          viewport_info.xy_extent[0], viewport_info.xy_extent[1],
+          regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch,cl.value,
+          static_cast<unsigned>(cl.ucp_ena),static_cast<unsigned>(cl.ucp_cull_only_ena),
+          static_cast<unsigned>(cl.clip_disable),static_cast<unsigned>(cl.vtx_kill_or),vertex_kill);
+      }
+    }
+  }
+
   auto vgt_draw_initiator = regs.Get<xenos::reg::VGT_DRAW_INITIATOR>();
 
   // The shader loads the guest 32 bit vertex index itself when the host lacks 32 bit indices.
@@ -3730,6 +3771,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     return draw_fail("update_bindings");
   }
 
+  std::array<std::pair<u32,u32>,kVertexFetchCount> vertex_ranges{};
+  std::array<u64,2> vertex_requested{};
+  size_t vertex_range_count=0;
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
   for (u32 i = 0; i < rex::CountOf(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     u32 vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
@@ -3737,11 +3781,15 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(static_cast<u32>(1) << j);
       u32 vfetch_index = i * 32 + j;
+      if (vfetch_index>=kVertexFetchCount) return draw_fail("vertex_fetch_index");
       u64 vfetch_bit = static_cast<u64>(1) << (vfetch_index & 63);
-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
+      const xenos::VertexFetch vfetch_constant=regs.GetVertexFetch(vfetch_index);
+      if ((vertex_buffers_in_sync_[vfetch_index >> 6]&vfetch_bit) &&
+          shared_memory_->IsRangeValid(vfetch_constant.address<<2,vfetch_constant.size<<2)) {
         continue;
       }
-      xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(vfetch_index);
+      // A stale page must be requested even with an unchanged descriptor.
+      vertex_buffers_in_sync_[vfetch_index >> 6]&=~vfetch_bit;
       switch (vfetch_constant.type) {
         case xenos::FetchConstantType::kVertex:
           break;
@@ -3760,14 +3808,16 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                       vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
           return false;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
-        REXGPU_FAIL(false,
-                    "Failed to request vertex buffer at 0x{:08X} (size {}) in the shared "
-                    "memory",
-                    vfetch_constant.address << 2, vfetch_constant.size << 2);
-      }
-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+      vertex_ranges[vertex_range_count++]={vfetch_constant.address<<2,vfetch_constant.size<<2};
+      vertex_requested[vfetch_index>>6]|=vfetch_bit;
     }
+  }
+  if (vertex_range_count) {
+    if (!shared_memory_->RequestRanges(vertex_ranges.data(),vertex_range_count))
+      return draw_fail("vertex_shared_memory");
+    // Publish residency only after all requested ranges succeed.
+    for (u32 i=0;i<vertex_requested.size();++i)
+      vertex_buffers_in_sync_[i]|=vertex_requested[i];
   }
 
   u32 memexport_extent_start = UINT32_MAX, memexport_extent_end = 0;
@@ -3836,6 +3886,45 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
                         std::make_pair(0u, SharedMemory::kBufferSize));
   } else {
     shared_memory_->Use(VulkanSharedMemory::Usage::kRead);
+  }
+
+  if (metro_clip_trace && draw_resolution_scale_x == 1 && draw_resolution_scale_y == 1 &&
+      vertex_shader->GetUcodeDataHash() == 0xD2A767E3841B7716ull &&
+      pixel_shader && (pixel_shader->GetUcodeDataHash() == 0x1429DDC4231217E0ull ||
+                       pixel_shader->GetUcodeDataHash() == 0x1EA41E58BC01C5FBull)) {
+    static thread_local u64 trace_frame=0;
+    static thread_local u32 trace_draw=0;
+    if (trace_frame != frame_current_) {
+      trace_frame=frame_current_;
+      trace_draw=0;
+    }
+    const u32 ordinal=++trace_draw;
+    // Capture early frames, then periodic frames throughout navigation.
+    // The limit is per frame; no dedup across differing labels or states.
+    if (ordinal <= 64 && (trace_frame <= 120 || trace_frame % 30 == 0)) {
+      draw_state::Scissor clip;
+      draw_state::GetScissor(regs,clip);
+      const auto clip_control = regs.Get<xenos::reg::PA_CL_CLIP_CNTL>();
+      REXGPU_INFO("METRO_TEXT_DRAW frame={} ordinal={} ps={:016X} guest_vertices={} host_vertices={} guest_prim={} index_kind={} x={} y={} w={} h={} viewport_x={} viewport_y={} viewport_w={} viewport_h={} clip_control={:08X}",
+        trace_frame,ordinal,pixel_shader->GetUcodeDataHash(),primitive_processing_result.guest_draw_vertex_count,
+        primitive_processing_result.host_draw_vertex_count,static_cast<u32>(prim_type),
+        static_cast<u32>(primitive_processing_result.index_buffer_type),
+        clip.offset[0],clip.offset[1],clip.extent[0],clip.extent[1],
+        viewport_info.xy_offset[0],viewport_info.xy_offset[1],
+        viewport_info.xy_extent[0],viewport_info.xy_extent[1],clip_control.value);
+      if (!clip_control.clip_disable) {
+        u32 packed = 0;
+        for (u32 plane = 0; plane < 6; ++plane) {
+          if (!(clip_control.ucp_ena & (1u << plane))) continue;
+          const auto first = std::to_underlying(xenos::Register::PA_CL_UCP_0_X) + plane * 4;
+          const auto& host_plane = system_constants_.user_clip_planes[packed++];
+          REXGPU_INFO("METRO_TEXT_PLANE frame={} ordinal={} plane={} guest={},{},{},{} host={},{},{},{}",
+            trace_frame,ordinal,plane,regs.Get<f32>(first),regs.Get<f32>(first+1),
+            regs.Get<f32>(first+2),regs.Get<f32>(first+3),
+            host_plane[0],host_plane[1],host_plane[2],host_plane[3]);
+        }
+      }
+    }
   }
 
   // Barriers submit after all commands that may dispatch or copy, then the render pass resumes.

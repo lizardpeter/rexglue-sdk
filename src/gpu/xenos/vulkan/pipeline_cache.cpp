@@ -37,6 +37,7 @@
 #include <rex/platform/sync.h>
 #include <rex/memory.h>
 #include "gpu/xenos/draw_state.h"
+#include "gpu/xenos/geometry_cull.h"
 #include "gpu/xenos/pipeline_priority.h"
 #include "gpu/xenos/pipeline/shader/spirv_builder.h"
 #include "gpu/xenos/pipeline/shader/spirv_translator.h"
@@ -1535,7 +1536,8 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
       key.type == PipelineGeometryShader::kPointList && key.user_clip_plane_cull
           ? key.user_clip_plane_count
           : 0;
-  u32 cull_distance_count = point_user_cull_distance_count + key.has_vertex_kill_and;
+  const u32 cull_distance_count=GeometryInputCullDistanceCount(
+      key.user_clip_plane_cull,key.user_clip_plane_count,key.has_vertex_kill_and);
   bool point_recalculate_clip_distances = key.type == PipelineGeometryShader::kPointList &&
                                           clip_distance_count && key.point_ps_ucp_mode >= 2;
   bool point_recalculate_cull_distances = key.type == PipelineGeometryShader::kPointList &&
@@ -1854,29 +1856,27 @@ VkShaderModule VulkanPipelineCache::GetGeometryShader(GeometryShaderKey key) {
     spv::Id const_member_in_gl_per_vertex_cull_distance =
         builder.makeIntConstant(member_in_gl_per_vertex_cull_distance);
     spv::Id const_float_0 = builder.makeFloatConstant(0.0f);
-    spv::Id cull_condition = spv::NoResult;
     u32 cull_distance_start = point_recalculate_cull_distances ? point_user_cull_distance_count : 0;
     if (cull_distance_start < cull_distance_count) {
-      for (u32 i = cull_distance_start; i < cull_distance_count; ++i) {
-        for (u32 j = 0; j < input_primitive_vertex_count; ++j) {
-          id_vector_temp.clear();
-          id_vector_temp.push_back(builder.makeIntConstant(static_cast<i32>(j)));
-          id_vector_temp.push_back(const_member_in_gl_per_vertex_cull_distance);
-          id_vector_temp.push_back(builder.makeIntConstant(static_cast<i32>(i)));
-          spv::Id cull_distance_is_negative = builder.createBinOp(
-              spv::OpFOrdLessThan, type_bool,
-              builder.createLoad(builder.createAccessChain(spv::StorageClassInput, in_gl_per_vertex,
-                                                           id_vector_temp),
-                                 spv::NoPrecision),
-              const_float_0);
-          if (cull_condition != spv::NoResult) {
-            cull_condition = builder.createBinOp(spv::OpLogicalAnd, type_bool, cull_condition,
-                                                 cull_distance_is_negative);
-          } else {
-            cull_condition = cull_distance_is_negative;
-          }
-        }
-      }
+      const spv::Id cull_condition=GeometryAnyCullPlane(
+          cull_distance_start,cull_distance_count,input_primitive_vertex_count,
+          [&](u32 plane,u32 vertex) {
+            id_vector_temp.clear();
+            id_vector_temp.push_back(builder.makeIntConstant(static_cast<i32>(vertex)));
+            id_vector_temp.push_back(const_member_in_gl_per_vertex_cull_distance);
+            id_vector_temp.push_back(builder.makeIntConstant(static_cast<i32>(plane)));
+            return builder.createBinOp(
+                spv::OpFOrdLessThan,type_bool,
+                builder.createLoad(builder.createAccessChain(spv::StorageClassInput,in_gl_per_vertex,
+                                                             id_vector_temp),spv::NoPrecision),
+                const_float_0);
+          },
+          [&](spv::Id lhs,spv::Id rhs) {
+            return builder.createBinOp(spv::OpLogicalAnd,type_bool,lhs,rhs);
+          },
+          [&](spv::Id lhs,spv::Id rhs) {
+            return builder.createBinOp(spv::OpLogicalOr,type_bool,lhs,rhs);
+          });
       REX_ASSERT(cull_condition != spv::NoResult);
       spv::Block& discard_predecessor = *builder.getBuildPoint();
       spv::Block& discard_then_block = builder.makeNewBlock();

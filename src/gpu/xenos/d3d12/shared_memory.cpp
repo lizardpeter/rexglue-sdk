@@ -313,15 +313,16 @@ bool D3D12SharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upl
       if (upload_buffer_mapping == nullptr) {
         REXGPU_FAIL(false, "Failed to get a shared memory upload buffer");
       }
-      MarkRangeValid(upload_range_start << GetPageSizeLog2(), static_cast<u32>(upload_buffer_size),
+      const size_t page_bytes=size_t{1}<<GetPageSizeLog2();
+      const size_t remaining=size_t{upload_range_length}<<GetPageSizeLog2();
+      if (!upload_buffer_size || upload_buffer_size>remaining ||
+          (upload_buffer_size&(page_bytes-1))) return false;
+      const u8* upload_source=GetPhysicalForRead(GetMemory(),
+          upload_range_start<<GetPageSizeLog2(),static_cast<u32>(upload_buffer_size));
+      if (!upload_source) return false;
+      MarkRangeValid(upload_range_start<<GetPageSizeLog2(),static_cast<u32>(upload_buffer_size),
                      false);
-      const u8* upload_source =
-          GetPhysicalForRead(GetMemory(), upload_range_start << GetPageSizeLog2(),
-                             static_cast<u32>(upload_buffer_size));
-      if (!upload_source) {
-        return false;
-      }
-      std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      std::memcpy(upload_buffer_mapping,upload_source,upload_buffer_size);
       command_list.D3DCopyBufferRegion(buffer_, upload_range_start << GetPageSizeLog2(),
                                        upload_buffer, static_cast<UINT64>(upload_buffer_offset),
                                        static_cast<UINT64>(upload_buffer_size));

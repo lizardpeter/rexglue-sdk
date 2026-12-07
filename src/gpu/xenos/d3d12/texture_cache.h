@@ -101,7 +101,7 @@ class D3D12TextureCache final : public TextureCache {
    *
    * @param used_texture_mask Mask of the used texture fetch constants.
    */
-  void RequestTextures(u32 used_texture_mask) override;
+  bool RequestTextures(u32 used_texture_mask) override;
 
   /**
    * Reports whether stored texture SRV keys match the current bindings and host shader binding

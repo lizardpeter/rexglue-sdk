@@ -655,12 +655,12 @@ void D3D12TextureCache::EndFrame() {
   }
 }
 
-void D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
+bool D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
 
-  TextureCache::RequestTextures(used_texture_mask);
+  if (!TextureCache::RequestTextures(used_texture_mask)) return false;
 
   // Loading 3D as 2D textures may bind compute pipelines, so they are created here.
   if (command_processor_.GetXenosSettings().texture_3d_to_2d.Get()) {
@@ -715,6 +715,7 @@ void D3D12TextureCache::RequestTextures(u32 used_texture_mask) {
               D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
     }
   }
+  return true;
 }
 
 bool D3D12TextureCache::IsActiveTextureSRVKeysUpToDate(

@@ -50,12 +50,12 @@ void ReclaimPages(Page*& submitted_first, Page*& submitted_last, Page*& writable
 template <typename Page>
 void ResetPageTimeline(Page*& submitted_first, Page*& submitted_last, Page*& writable_first,
                        Page*& writable_last) {
-  if (writable_last) {
-    writable_last->next = submitted_first;
-  } else {
-    writable_first = submitted_first;
+  // An empty submitted list must not discard the writable tail.
+  if (submitted_first) {
+    if (writable_last) writable_last->next=submitted_first;
+    else writable_first=submitted_first;
+    writable_last=submitted_last;
   }
-  writable_last = submitted_last;
   submitted_first = nullptr;
   submitted_last = nullptr;
 

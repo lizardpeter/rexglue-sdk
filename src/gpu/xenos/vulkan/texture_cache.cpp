@@ -496,12 +496,12 @@ void VulkanTextureCache::EndFrame() {
   }
 }
 
-void VulkanTextureCache::RequestTextures(u32 used_texture_mask) {
+bool VulkanTextureCache::RequestTextures(u32 used_texture_mask) {
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
 
-  TextureCache::RequestTextures(used_texture_mask);
+  if (!TextureCache::RequestTextures(used_texture_mask)) return false;
 
   if (command_processor_.GetXenosSettings().texture_3d_to_2d.Get()) {
     u32 textures_3d = used_texture_mask;
@@ -569,6 +569,7 @@ void VulkanTextureCache::RequestTextures(u32 used_texture_mask) {
       }
     }
   }
+  return true;
 }
 
 VkImageView VulkanTextureCache::GetActiveBindingOrNullImageView(u32 fetch_constant_index,

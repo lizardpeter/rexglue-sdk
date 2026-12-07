@@ -104,7 +104,7 @@ class REX_GPU_XENOS_API TextureCache : public rex::NonCopyable {
     texture_bindings_in_sync_ &= ~mask;
   }
 
-  virtual void RequestTextures(u32 used_texture_mask);
+  virtual bool RequestTextures(u32 used_texture_mask);
 
   // Active textures are those of the latest RequestTextures call.
 

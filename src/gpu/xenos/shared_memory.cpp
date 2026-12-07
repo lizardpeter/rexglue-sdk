@@ -336,7 +336,10 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
     if (start > kBufferSize || (kBufferSize - start) < length) {
       return false;
     }
-    merged_ranges.emplace_back(start, length);
+    const u32 page_mask=(u32{1}<<page_size_log2_)-1;
+    const u32 page_start=start&~page_mask;
+    const u32 page_end=(start+length+page_mask)&~page_mask;
+    merged_ranges.emplace_back(page_start,page_end-page_start);
   }
   if (merged_ranges.empty()) {
     return true;
@@ -443,6 +446,22 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   }
 
   return UploadRanges(upload_ranges_);
+}
+
+bool SharedMemory::IsRangeValid(u32 start,u32 length) const {
+  if (!length) return true;
+  if (start>=kBufferSize || length>kBufferSize-start) return false;
+  const u32 first=start>>page_size_log2_;
+  const u32 last=(start+length-1)>>page_size_log2_;
+  auto lock=AcquireLock();
+  if ((last>>6)>=system_page_flags_valid_.size()) return false;
+  for (u32 block=first>>6;block<=last>>6;++block) {
+    u64 mask=UINT64_MAX;
+    if (block==(first>>6)) mask&=UINT64_MAX<<(first&63);
+    if (block==(last>>6)) mask&=UINT64_MAX>>(63-(last&63));
+    if ((system_page_flags_valid_[block]&mask)!=mask) return false;
+  }
+  return true;
 }
 
 bool SharedMemory::RequestRange(u32 start, u32 length) {

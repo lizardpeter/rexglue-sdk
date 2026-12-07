@@ -82,7 +82,7 @@ std::unique_ptr<GraphicsUploadBufferPool::Page> D3D12UploadBufferPool::CreatePag
   void* mapping;
   if (FAILED(buffer->Map(0, &read_range, &mapping))) {
     REXUI_ERROR("Failed to map a D3D upload buffer with {} bytes", page_size_);
-    buffer->Release();
+    // ComPtr owns this reference and releases it on scope exit.
     return nullptr;
   }
   return std::make_unique<D3D12Page>(buffer.Get(), mapping);

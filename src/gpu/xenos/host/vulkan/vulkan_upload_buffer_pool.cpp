@@ -104,7 +104,7 @@ std::unique_ptr<GraphicsUploadBufferPool::Page> VulkanUploadBufferPool::CreatePa
         VkMemoryRequirements memory_requirements_expanded;
         dfn.vkGetBufferMemoryRequirements(device, buffer_expanded, &memory_requirements_expanded);
         u32 memory_type_expanded = objects::ChooseHostMemoryType(
-            vulkan_device_->GetMemoryTypes(), memory_requirements.memoryTypeBits, false);
+            vulkan_device_->GetMemoryTypes(), memory_requirements_expanded.memoryTypeBits, false);
         if (memory_requirements_expanded.size <= allocation_size_ &&
             memory_type_expanded != UINT32_MAX) {
           page_size_ = static_cast<size_t>(allocation_size_);

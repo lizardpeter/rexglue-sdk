@@ -67,16 +67,18 @@ GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::Request(u64 submission
                                                                   size_t alignment,
                                                                   size_t& offset_out) {
   alignment = std::max(alignment, static_cast<size_t>(1));
-  REX_ASSERT(rex::is_pow2(alignment));
-  size = rex::RoundUpPow2(size, alignment);
-  REX_ASSERT(size <= page_size_);
-  if (size > page_size_) {
-    return nullptr;
-  }
+  if (!rex::is_pow2(alignment) || !page_size_ || size>page_size_ ||
+      ((-size)&(alignment-1))>page_size_-size) return nullptr;
+  size += (-size)&(alignment-1);
   REX_ASSERT(!current_page_used_ || submission_index >= writable_first_->last_submission_index);
   REX_ASSERT(!submitted_last_ || submission_index >= submitted_last_->last_submission_index);
-  size_t current_page_used_aligned = rex::RoundUpPow2(current_page_used_, alignment);
-  if (current_page_used_aligned + size > page_size_ || !writable_first_) {
+  const size_t padding=(-current_page_used_)&(alignment-1);
+  size_t current_page_used_aligned=0;
+  const bool fits=current_page_used_<=page_size_ &&
+      padding<=page_size_-current_page_used_ &&
+      size<=page_size_-current_page_used_-padding;
+  if (fits) current_page_used_aligned=current_page_used_+padding;
+  if (!fits || !writable_first_) {
     if (writable_first_) {
       FlushWrites();
       if (submitted_last_) {
@@ -91,6 +93,11 @@ GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::Request(u64 submission
         writable_last_ = nullptr;
       }
     }
+    // The old current page has already been retired. Reset its counters
+    // before allocation, including the path where the host runs out of memory.
+    current_page_used_=0;
+    current_page_used_aligned=0;
+    current_page_flushed_=0;
     if (!writable_first_) {
       std::unique_ptr<Page> created = CreatePageImplementation();
       if (!created) {
@@ -101,9 +108,6 @@ GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::Request(u64 submission
       writable_first_->next = nullptr;
       writable_last_ = writable_first_;
     }
-    current_page_used_ = 0;
-    current_page_used_aligned = 0;
-    current_page_flushed_ = 0;
   }
   writable_first_->last_submission_index = submission_index;
   offset_out = current_page_used_aligned;
@@ -114,12 +118,16 @@ GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::Request(u64 submission
 GraphicsUploadBufferPool::Page* GraphicsUploadBufferPool::RequestPartial(
     u64 submission_index, size_t size, size_t alignment, size_t& offset_out, size_t& size_out) {
   alignment = std::max(alignment, static_cast<size_t>(1));
-  REX_ASSERT(rex::is_pow2(alignment));
-  size = rex::RoundUpPow2(size, alignment);
-  size = std::min(size, page_size_);
-  size_t current_page_used_aligned = rex::RoundUpPow2(current_page_used_, alignment);
-  if (current_page_used_aligned + alignment <= page_size_) {
-    size = std::min(size, (page_size_ - current_page_used_aligned) & ~(alignment - 1));
+  if (!size || !rex::is_pow2(alignment)) return nullptr;
+  const size_t maximum=page_size_&~(alignment-1);
+  if (!maximum) return nullptr;
+  size=std::min(size,maximum);
+  size+=(-size)&(alignment-1);
+  const size_t padding=(-current_page_used_)&(alignment-1);
+  if (writable_first_ && current_page_used_<=page_size_ &&
+      padding<=page_size_-current_page_used_) {
+    const size_t available=(page_size_-current_page_used_-padding)&~(alignment-1);
+    if (available) size=std::min(size,available);
   }
   Page* page = Request(submission_index, size, alignment, offset_out);
   if (!page) {

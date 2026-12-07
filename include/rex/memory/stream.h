@@ -199,7 +199,7 @@ class REX_API RingBuffer {
    *
    * @return True when no bytes are waiting to be read.
    */
-  bool IsEmpty() const { return read_offset_ == write_offset_; }
+  bool IsEmpty() const { return !full_read_span_ && read_offset_ == write_offset_; }
 
   RingSizeT GetReadOffset() const { return read_offset_; }
 
@@ -213,10 +213,11 @@ class REX_API RingBuffer {
    *
    * @param offset New offset, wrapped to the capacity.
    */
-  void SetReadOffset(size_t offset) { read_offset_ = static_cast<RingSizeT>(offset) % capacity_; }
+  void SetReadOffset(size_t offset) { full_read_span_=false; read_offset_ = static_cast<RingSizeT>(offset) % capacity_; }
 
   /** Returns the number of bytes between the read and write offsets. */
   RingSizeT GetReadCount() const {
+    if (full_read_span_) return capacity_;
     RingSizeT read_offs = read_offset_;
     RingSizeT write_offs = write_offset_;
     RingSizeT cap = capacity_;
@@ -239,13 +240,22 @@ class REX_API RingBuffer {
    *
    * @param offset New offset, wrapped to the capacity.
    */
-  void SetWriteOffset(size_t offset) { write_offset_ = static_cast<RingSizeT>(offset) % capacity_; }
+  void SetWriteOffset(size_t offset) { full_read_span_=false; write_offset_ = static_cast<RingSizeT>(offset) % capacity_; }
+
+  // A linear input occupies the entire backing span. The normal circular
+  // offset pair (0,0) would otherwise be indistinguishable from empty.
+  // This is read-only initialization, consumed on the first actual read.
+  void SetFullReadRange() {
+    read_offset_=write_offset_=0;
+    full_read_span_=capacity_!=0;
+  }
 
   /**
    * Returns the number of bytes that can be written. It is the full capacity when the buffer is
    * empty.
    */
   RingSizeT GetWriteCount() const {
+    if (full_read_span_) return 0;
     RingSizeT read_offs = read_offset_;
     RingSizeT write_offs = write_offset_;
     RingSizeT cap = capacity_;
@@ -362,12 +372,14 @@ class REX_API RingBuffer {
   RingSizeT capacity_ = 0;
   RingSizeT read_offset_ = 0;
   RingSizeT write_offset_ = 0;
+  bool full_read_span_ = false;
 };
 
 /** Reads a 32 bit value and swaps its byte order. The capacity must be a multiple of 4. */
 template <>
 inline u32 RingBuffer::ReadAndSwap<u32>() {
   REX_ASSERT(capacity_ >= 4);
+  full_read_span_=false;
   RingSizeT read_offs = read_offset_;
   RingSizeT next_read_offs = read_offs + 4;
   if (next_read_offs == capacity_) [[unlikely]] {

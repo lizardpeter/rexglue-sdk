@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <array>
 #include <bit>
 #include <algorithm>
 #include <cstdarg>
@@ -1820,6 +1821,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
     REXGPU_ERROR(
         "IssueSwap: RequestSwapTexture failed, fetch0: {:08X} {:08X} {:08X} {:08X} {:08X} {:08X}",
         fetch.dword_0, fetch.dword_1, fetch.dword_2, fetch.dword_3, fetch.dword_4, fetch.dword_5);
+    EndSubmission(true);
     return;
   }
   D3D12_RESOURCE_DESC swap_texture_desc = swap_texture_resource->GetDesc();
@@ -2121,8 +2123,7 @@ void D3D12CommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 
 
         // Submit all commands before returning the image, as the presenter submits its own after.
         SubmitBarriers();
-        EndSubmission(true);
-        return true;
+        return EndSubmission(true);
       });
 
   // End the frame even without presenting, to prevent leaking per frame resources.
@@ -2277,7 +2278,7 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   u32 used_texture_mask =
       vertex_shader->GetUsedTextureMaskAfterTranslation() |
       (pixel_shader != nullptr ? pixel_shader->GetUsedTextureMaskAfterTranslation() : 0);
-  texture_cache_->RequestTextures(used_texture_mask);
+  if (!texture_cache_->RequestTextures(used_texture_mask)) return false;
 
   // Bind the pipeline after everything that may bind other pipelines.
   if (current_guest_pipeline_ != pipeline_handle) {
@@ -2339,18 +2340,22 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
   }
   // Must not call anything that can change the descriptor heap from now on.
 
+  std::array<std::pair<u32,u32>,kVertexFetchCount> vertex_ranges{};
+  std::array<u64,2> vertex_requested{};
+  size_t vertex_range_count=0;
   const Shader::ConstantRegisterMap& constant_map_vertex = vertex_shader->GetConstantRegisterMap();
   for (u32 i = 0; i < rex::CountOf(constant_map_vertex.vertex_fetch_bitmap); ++i) {
     u32 vfetch_bits_remaining = constant_map_vertex.vertex_fetch_bitmap[i];
     u32 j;
     while (rex::bit_scan_forward(vfetch_bits_remaining, &j)) {
       vfetch_bits_remaining &= ~(static_cast<u32>(1) << j);
-      u32 vfetch_index = i * 32 + j;
-      u64 vfetch_bit = static_cast<u64>(1) << (vfetch_index & 63);
-      if (vertex_buffers_in_sync_[vfetch_index >> 6] & vfetch_bit) {
-        continue;
-      }
-      xenos::VertexFetch vfetch_constant = regs.GetVertexFetch(vfetch_index);
+      const u32 vfetch_index=i*32+j;
+      if (vfetch_index>=kVertexFetchCount) return false;
+      const u64 vfetch_bit=u64{1}<<(vfetch_index&63);
+      const xenos::VertexFetch vfetch_constant=regs.GetVertexFetch(vfetch_index);
+      if ((vertex_buffers_in_sync_[vfetch_index>>6]&vfetch_bit) &&
+          shared_memory_->IsRangeValid(vfetch_constant.address<<2,vfetch_constant.size<<2)) continue;
+      vertex_buffers_in_sync_[vfetch_index>>6]&=~vfetch_bit;
       switch (vfetch_constant.type) {
         case xenos::FetchConstantType::kVertex:
           break;
@@ -2369,14 +2374,14 @@ bool D3D12CommandProcessor::IssueDraw([[maybe_unused]] xenos::PrimitiveType prim
                       vfetch_index, vfetch_constant.dword_0, vfetch_constant.dword_1);
           return false;
       }
-      if (!shared_memory_->RequestRange(vfetch_constant.address << 2, vfetch_constant.size << 2)) {
-        REXGPU_FAIL(false,
-                    "Failed to request vertex buffer at 0x{:08X} (size {}) in the "
-                    "shared memory",
-                    vfetch_constant.address << 2, vfetch_constant.size << 2);
-      }
-      vertex_buffers_in_sync_[vfetch_index >> 6] |= vfetch_bit;
+      vertex_ranges[vertex_range_count++]={vfetch_constant.address<<2,vfetch_constant.size<<2};
+      vertex_requested[vfetch_index>>6]|=vfetch_bit;
     }
+  }
+  if (vertex_range_count) {
+    if (!shared_memory_->RequestRanges(vertex_ranges.data(),vertex_range_count)) return false;
+    for (u32 i=0;i<vertex_requested.size();++i)
+      vertex_buffers_in_sync_[i]|=vertex_requested[i];
   }
 
   memexport_ranges_.clear();

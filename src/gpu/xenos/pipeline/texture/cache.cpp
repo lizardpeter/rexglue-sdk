@@ -258,7 +258,7 @@ bool TextureCache::CommitPreparedTextureLoad(const PendingTextureLoad& pending_l
   return true;
 }
 
-void TextureCache::RequestTextures(u32 used_texture_mask) {
+bool TextureCache::RequestTextures(u32 used_texture_mask) {
   const auto& regs = GetRegisterFile();
 
   if (texture_became_outdated_.exchange(false, std::memory_order_acquire)) {
@@ -371,20 +371,28 @@ void TextureCache::RequestTextures(u32 used_texture_mask) {
         pending_shared_memory_range_pairs.data(), pending_shared_memory_range_pairs.size());
   }
 
+  bool uploaded=true;
   if (batched_shared_memory_request_succeeded) {
     for (const PendingTextureLoad& pending_load : pending_texture_loads) {
-      CommitPreparedTextureLoad(pending_load);
+      if (!CommitPreparedTextureLoad(pending_load)) uploaded=false;
     }
   } else {
     for (const PendingTextureLoad& pending_load : pending_texture_loads) {
-      if (pending_load.texture != nullptr) {
-        LoadTextureData(*pending_load.texture);
-      }
+      if (pending_load.texture && !LoadTextureData(*pending_load.texture)) uploaded=false;
     }
+  }
+  if (!uploaded) {
+    // Failed untile/upload is not a usable texture binding. Retain the
+    // cache objects and their outdated bits, but retry binding next draw.
+    // Also publish any invalid-register transitions in this request.
+    ResetTextureBindings();
+    if (bindings_changed) UpdateHostTextureBindings(bindings_changed);
+    return false;
   }
   if (bindings_changed) {
     UpdateHostTextureBindings(bindings_changed);
   }
+  return true;
 }
 
 const char* TextureCache::TextureKey::GetLogDimensionName(xenos::DataDimension dimension) {

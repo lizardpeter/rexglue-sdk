@@ -283,16 +283,24 @@ bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& up
         successful = false;
         break;
       }
-      MarkRangeValid(upload_range_start << GetPageSizeLog2(), static_cast<u32>(upload_buffer_size),
-                     false);
-      const u8* upload_source =
-          GetPhysicalForRead(GetMemory(), upload_range_start << GetPageSizeLog2(),
-                             static_cast<u32>(upload_buffer_size));
-      if (!upload_source) {
-        successful = false;
+      const VkDeviceSize page_bytes=VkDeviceSize{1}<<GetPageSizeLog2();
+      const VkDeviceSize remaining=VkDeviceSize{upload_range_length}<<GetPageSizeLog2();
+      if (!upload_buffer_size || upload_buffer_size>remaining ||
+          (upload_buffer_size&(page_bytes-1))) {
+        REXGPU_ERROR("Shared memory: invalid partial upload extent {}",upload_buffer_size);
+        successful=false;
         break;
       }
-      std::memcpy(upload_buffer_mapping, upload_source, upload_buffer_size);
+      const u8* upload_source =
+          GetPhysicalForRead(GetMemory(),upload_range_start<<GetPageSizeLog2(),
+                             static_cast<u32>(upload_buffer_size));
+      if (!upload_source) {
+        successful=false;
+        break;
+      }
+      MarkRangeValid(upload_range_start<<GetPageSizeLog2(),static_cast<u32>(upload_buffer_size),
+                     false);
+      std::memcpy(upload_buffer_mapping,upload_source,upload_buffer_size);
       if (upload_buffer_previous != upload_buffer && !upload_regions_.empty()) {
         REX_ASSERT(upload_buffer_previous != VK_NULL_HANDLE);
         command_buffer.CmdVkCopyBuffer(upload_buffer_previous, buffer_,

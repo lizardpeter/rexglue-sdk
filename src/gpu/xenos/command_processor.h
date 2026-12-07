@@ -11,6 +11,7 @@
 
 #pragma once
 
+#include <array>
 #include <atomic>
 #include <bit>
 #include <cstring>
@@ -134,15 +135,15 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   /**
    * Sets the primary ring buffer. The worker applies it before it reads the next packet, so the
-   * read index is 0 once it returns to its loop, and the call does not wait for the worker.
+   * read and write indices are reset before the call returns, and the old writeback is retired.
    *
    * @param ptr The physical address of the buffer.
    * @param size_log2 The log2 of the buffer size in quadwords.
    */
   void InitializeRingBuffer(u32 ptr, u32 size_log2);
   /**
-   * Enables writing the read pointer back to memory. The worker applies it at its next loop, and
-   * the call does not wait for the worker.
+   * Enables writing the read pointer back to memory. Publishes the current read index before
+   * returning, so the producer may safely start the new queue.
    *
    * @param ptr RB_RPTR_ADDR of CP_RB_RPTR_ADDR (0x70C), the address to write the read pointer to.
    * @param block_size_log2 RB_BLKSZ of CP_RB_CNTL (0x704), log2 of quadwords read between updates.
@@ -267,7 +268,7 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}
-  void ExecuteIndirectBuffer(u32 ptr, u32 length);
+  bool ExecuteIndirectBuffer(u32 ptr, u32 length);
   bool ExecutePacket(memory::RingBuffer* reader);
   bool ExecutePacketType0(memory::RingBuffer* reader, u32 packet);
   bool ExecutePacketType1(memory::RingBuffer* reader, u32 packet);
@@ -387,6 +388,11 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
 
   u32 primary_buffer_ptr_ = 0;
   u32 primary_buffer_size_ = 0;
+  // Worker-owned: a failed ring cannot publish completion until reprogrammed.
+  bool primary_faulted_ = false;
+  // Worker-owned active indirect calls. Reusing a completed child is legal.
+  std::array<u64,64> indirect_stack_{};
+  size_t indirect_depth_=0;
 
   u32 read_ptr_index_ = 0;
   u32 read_ptr_update_freq_ = 0;

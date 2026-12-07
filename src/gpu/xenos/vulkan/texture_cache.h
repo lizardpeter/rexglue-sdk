@@ -88,7 +88,7 @@ class VulkanTextureCache final : public TextureCache {
    *
    * @param used_texture_mask Mask of used fetch constants.
    */
-  void RequestTextures(u32 used_texture_mask) override;
+  bool RequestTextures(u32 used_texture_mask) override;
 
   VkImageView GetActiveBindingOrNullImageView(u32 fetch_constant_index,
                                               xenos::FetchOpDimension dimension, bool is_signed);
