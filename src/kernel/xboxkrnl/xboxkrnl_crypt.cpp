@@ -13,6 +13,13 @@
 #include <array>
 #include <cstring>
 #include <vector>
+#include <cctype>
+#include <string>
+#include <optional>
+#include <mutex>
+#include <fstream>
+#include <format>
+#include <filesystem>
 
 #include <rex/logging/log_category.h>
 #include <rex/memory/mapped_ptr.h>
@@ -31,6 +38,8 @@
 #include <rex/ppc/hook.h>
 #include <rex/types.h>
 #include <rex/kernel/title_runtime.h>
+#include <rex/kernel/kernel_settings.h>
+#include <rex/path_settings.h>
 #include <rex/kernel/guest_memory.h>
 #include <rex/kernel/types/thread.h>
 #include <rex/kernel/types/status.h>
@@ -781,25 +790,17 @@ u32 XeCryptBnQwBeSigVerify_entry(u32 sig_address, u32 hash_address, u32 salt_add
   return std::memcmp(recovered.data(),&expected,sizeof(expected))==0 ? 1 : 0;
 }
 
-void XeCryptRandom_entry(u32 address, u32 buf_size) {
-  // Original export is void: zero bytes is a no-op. Never report fake
-  // entropy, silently truncate a request, or substitute deterministic data.
-  if (!buf_size) return;
-  auto& memory = kernel::GetCurrent().GetGuestMemory();
-  auto bytes = memory.GetWritableSpan(address, buf_size);
-  if (!address || !bytes) {
-    REXKRNL_ERROR("XeCryptRandom: invalid guest output extent");
-    std::abort();
-  }
-  auto* output = reinterpret_cast<u8*>(bytes->data());
-  size_t remaining = bytes->size();
+namespace {
+
+// The system's entropy source; false when it fails.
+bool FillSystemEntropy(u8* output, size_t size) {
+  size_t remaining = size;
   while (remaining) {
     const size_t chunk = std::min(remaining, size_t{256 * 1024});
 #if REX_PLATFORM_WIN32
     if (BCryptGenRandom(nullptr, output, static_cast<ULONG>(chunk),
                         BCRYPT_USE_SYSTEM_PREFERRED_RNG) != 0) {
-      REXKRNL_ERROR("XeCryptRandom: system entropy failure");
-      std::abort();
+      return false;
     }
     const size_t done = chunk;
 #elif REX_PLATFORM_LINUX
@@ -808,8 +809,7 @@ void XeCryptRandom_entry(u32 address, u32 buf_size) {
     ssize_t count;
     do { count = getrandom(output, chunk, 0); } while (count < 0 && errno == EINTR);
     if (count <= 0 || static_cast<size_t>(count) > chunk) {
-      REXKRNL_ERROR("XeCryptRandom: system entropy failure");
-      std::abort();
+      return false;
     }
     const size_t done = static_cast<size_t>(count);
 #elif REX_PLATFORM_MAC
@@ -820,6 +820,25 @@ void XeCryptRandom_entry(u32 address, u32 buf_size) {
 #endif
     output += done;
     remaining -= done;
+  }
+  return true;
+}
+
+}  // namespace
+
+void XeCryptRandom_entry(u32 address, u32 buf_size) {
+  // Original export is void: zero bytes is a no-op. Never report fake
+  // entropy, silently truncate a request, or substitute deterministic data.
+  if (!buf_size) return;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  auto bytes = memory.GetWritableSpan(address, buf_size);
+  if (!address || !bytes) {
+    REXKRNL_ERROR("XeCryptRandom: invalid guest output extent");
+    std::abort();
+  }
+  if (!FillSystemEntropy(reinterpret_cast<u8*>(bytes->data()), bytes->size())) {
+    REXKRNL_ERROR("XeCryptRandom: system entropy failure");
+    std::abort();
   }
   if (std::getenv("X360_METRO_GUIDE_TRACE")) {
     static std::atomic<unsigned> samples{0};
@@ -1426,7 +1445,91 @@ u32 XeKeysGetKey_entry(u32 id, u32 key_address, u32 length_address) {
 }
 
 REX_EXPORT_STUB(__imp__XeKeysGetDigest);
-REX_EXPORT_STUB(__imp__XeKeysGetConsoleID);
+namespace {
+
+using ConsoleId = std::array<u8, 5>;
+
+std::optional<ConsoleId> ParseConsoleId(std::string_view text) {
+  while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back())))
+    text.remove_suffix(1);
+  if (text.size() != 10) return std::nullopt;
+  ConsoleId id{};
+  for (size_t i = 0; i < 10; ++i) {
+    const char c = text[i];
+    const int digit = c >= '0' && c <= '9'   ? c - '0'
+                      : c >= 'a' && c <= 'f' ? c - 'a' + 10
+                      : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                                             : -1;
+    if (digit < 0) return std::nullopt;
+    id[i / 2] = static_cast<u8>(id[i / 2] << 4 | digit);
+  }
+  return id;
+}
+
+// The hosted console's ID: the kernel.console_id setting, else the one kept in
+// <user root>/console_id, generated from system entropy the first time. There is no key vault,
+// so no console certificate carries it.
+std::optional<ConsoleId> HostConsoleId() {
+  auto& state = kernel::GetCurrentState();
+  std::lock_guard lock(state.console_id_mutex);
+  auto& cached = state.console_id;
+  if (cached) return cached;
+  const std::string configured = state.GetKernelSettings().console_id.Get();
+  if (!configured.empty()) {
+    cached = ParseConsoleId(configured);
+    if (!cached) REXKRNL_ERROR("kernel.console_id '{}' is not 10 hex digits", configured);
+    return cached;
+  }
+  const std::filesystem::path file = REX_PATHS().user_root.Get() / "console_id";
+  if (std::ifstream in(file); in) {
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    cached = ParseConsoleId(text);
+    if (!cached) REXKRNL_ERROR("{} does not hold 10 hex digits", file.string());
+    return cached;
+  }
+  ConsoleId id{};
+  if (!FillSystemEntropy(id.data(), id.size())) {
+    REXKRNL_ERROR("console ID: system entropy failure");
+    return std::nullopt;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream out(file, std::ios::trunc);
+  out << std::format("{:02X}{:02X}{:02X}{:02X}{:02X}\n", id[0], id[1], id[2], id[3], id[4]);
+  if (!out.flush()) {
+    REXKRNL_ERROR("console ID could not be kept in {}", file.string());
+    return std::nullopt;
+  }
+  REXKRNL_INFO("generated console ID {:02X}{:02X}{:02X}{:02X}{:02X} in {}", id[0], id[1], id[2],
+               id[3], id[4], file.string());
+  cached = id;
+  return cached;
+}
+
+}  // namespace
+
+// Retail 80109010: the 5-byte ID from the console certificate (bytes 2 to 6), and optionally the
+// 12 characters "%011I64u%X" of (id >> 4, id & 0xF), without a terminator.
+u32 XeKeysGetConsoleID_entry(u32 raw_address, u32 text_address) {
+  const auto id = HostConsoleId();
+  if (!id) return X_STATUS_UNSUCCESSFUL;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  if (raw_address) {
+    auto out = memory.GetWritableSpan(raw_address, id->size());
+    if (!out) return X_STATUS_ACCESS_VIOLATION;
+    std::memcpy(out->data(), id->data(), id->size());
+  }
+  if (text_address) {
+    u64 value = 0;
+    for (u8 b : *id) value = value << 8 | b;
+    const std::string text = std::format("{:011}{:X}", value >> 4, value & 0xF);
+    auto out = memory.GetWritableSpan(text_address, 12);
+    if (!out) return X_STATUS_ACCESS_VIOLATION;
+    std::memcpy(out->data(), text.data(), 12);
+  }
+  return X_STATUS_SUCCESS;
+}
+
 REX_EXPORT_STUB(__imp__XeKeysGetConsoleType);
 REX_EXPORT_STUB(__imp__XeKeysQwNeRsaPrvCrypt);
 REX_EXPORT_STUB(__imp__XeKeysAesCbc);
@@ -1489,6 +1592,7 @@ REX_EXPORT_STUB(__imp__XeCryptEccEcdsaVerifySignature);
 }  // namespace rex::kernel::xboxkrnl
 
 REX_EXPORT(__imp__XeKeysGetKey, rex::kernel::xboxkrnl::XeKeysGetKey_entry)
+REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
 
 REX_EXPORT(__imp__XeCryptRc4Key, rex::kernel::xboxkrnl::XeCryptRc4Key_entry)
 REX_EXPORT(__imp__XeCryptRc4Ecb, rex::kernel::xboxkrnl::XeCryptRc4Ecb_entry)

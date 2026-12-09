@@ -36,6 +36,11 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(u32, console_keyboard_layout, 0, "XConfig keyboard layout preference");
   REX_SETTING(u32, console_captions, 0, "XConfig closed captions preference");
   REX_SETTING(u32, console_caption_flags, 0, "XConfig closed caption style flags");
+  // The hosted console's identity (XeKeysGetConsoleID), which XAM records in the packages it
+  // creates. Not read from any physical console's key vault.
+  REX_SETTING(std::string, console_id, "",
+              "Console ID as 10 hex digits; empty uses one generated once and kept in the user root",
+              kUntilLaunch);
 
   KernelSettings();
 };

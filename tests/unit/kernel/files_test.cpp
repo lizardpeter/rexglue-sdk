@@ -2695,3 +2695,27 @@ REX_TEST_CASE("metro_io_runtime: actual original XTT signatures through native g
     });
   }
 }
+
+REX_TEST_CASE("metro_io_runtime: the hosted console ID is generated once and kept",
+              "[kernel][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 raw = c.Alloc(8), text = c.Alloc(16), again = c.Alloc(8);
+    for (u32 off = 0; off < 16; off += 4) c.Store32(text + off, 0x5A5A5A5Au);
+    REQUIRE(c.Kernel("XeKeysGetConsoleID", {raw, text}) == 0);
+    REQUIRE(c.Kernel("XeKeysGetConsoleID", {again, 0}) == 0);
+    u64 value = 0;
+    for (u32 i = 0; i < 5; ++i) {
+      const u8 byte = static_cast<u8>(c.Load32(raw + i) >> 24);
+      CHECK(byte == static_cast<u8>(c.Load32(again + i) >> 24));
+      value = value << 8 | byte;
+    }
+    // Retail 80109010: "%011I64u%X" of (id >> 4, id & 0xF), 12 characters, no terminator.
+    std::string expected = std::format("{:011}{:X}", value >> 4, value & 0xF);
+    std::string written;
+    for (u32 i = 0; i < 12; ++i) written.push_back(static_cast<char>(c.Load32(text + i) >> 24));
+    CHECK(written == expected);
+    CHECK((c.Load32(text + 12) >> 24) == 0x5A);
+    CHECK(c.Kernel("XeKeysGetConsoleID", {0, 0}) == 0);
+  });
+}

@@ -179,6 +179,9 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
     std::shared_ptr<filesystem::ISTFSVolume> volume;
   };
   std::unordered_map<u32, StfsDevice> stfs_devices;
+  /** The hosted console ID once read or generated (XeKeysGetConsoleID). */
+  std::mutex console_id_mutex;
+  std::optional<std::array<u8, 5>> console_id;
 
   /**
    * @return The file system, null before Load.
