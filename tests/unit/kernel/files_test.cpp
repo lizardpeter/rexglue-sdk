@@ -2745,3 +2745,34 @@ REX_TEST_CASE("metro_io_runtime: roaming obfuscation round-trips XAM's Account r
     CHECK(c.Kernel("XeKeysObfuscate", {0, plain, 0x17C, sealed, sealed_size}) != 0);
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: the hosted console signs and verifies package hashes",
+              "[kernel][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 hash = c.Alloc(0x14), signature = c.Alloc(0x228), cert = c.Alloc(0x1A8);
+    const u32 same = c.Alloc(4), id = c.Alloc(8);
+    for (u32 off = 0; off < 0x14; off += 4) c.Store32(hash + off, 0x11223344u + off);
+    REQUIRE(c.Kernel("XeKeysConsolePrivateKeySign", {hash, signature}) == 0);
+    REQUIRE(c.Kernel("XeKeysGetConsoleCertificate", {cert}) == 0);
+    REQUIRE(c.Kernel("XeKeysGetConsoleID", {id, 0}) == 0);
+    // Retail layout: certificate size, then the console ID; the signature carries the certificate.
+    CHECK((c.Load32(cert) >> 16) == 0x1A8);
+    for (u32 i = 0; i < 5; ++i) CHECK((c.Load32(cert + 2 + i) >> 24) == (c.Load32(id + i) >> 24));
+    for (u32 off = 0; off < 0x1A8; off += 4) CHECK(c.Load32(signature + off) == c.Load32(cert + off));
+    c.Store32(same, 0xFFFFFFFFu);
+    CHECK(c.Kernel("XeKeysConsoleSignatureVerification", {hash, signature, same}) == 1);
+    CHECK(c.Load32(same) == 1);
+    CHECK(c.Kernel("XeKeysConsoleSignatureVerification", {hash, signature, 0}) == 1);
+    // A different hash, a changed signature or a changed certificate fails.
+    c.Store32(hash, c.Load32(hash) ^ 1);
+    CHECK(c.Kernel("XeKeysConsoleSignatureVerification", {hash, signature, 0}) == 0);
+    c.Store32(hash, c.Load32(hash) ^ 1);
+    c.Store32(signature + 0x1C0, c.Load32(signature + 0x1C0) ^ 0x100);
+    CHECK(c.Kernel("XeKeysConsoleSignatureVerification", {hash, signature, 0}) == 0);
+    c.Store32(signature + 0x1C0, c.Load32(signature + 0x1C0) ^ 0x100);
+    c.Store32(signature + 0x40, c.Load32(signature + 0x40) ^ 1);
+    CHECK(c.Kernel("XeKeysConsoleSignatureVerification", {hash, signature, same}) == 0);
+    CHECK(c.Load32(same) == 0);
+  });
+}

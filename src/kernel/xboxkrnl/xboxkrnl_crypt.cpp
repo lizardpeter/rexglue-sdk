@@ -1428,20 +1428,130 @@ u32 XeKeysHmacShaUsingKey_entry(MappedVoid obscured_key, MappedVoid inp_1, u32 i
   return X_STATUS_SUCCESS;
 }
 
-u32 XeKeysConsolePrivateKeySign_entry([[maybe_unused]] MappedVoid hash,
-                                      [[maybe_unused]] MappedVoid signature) {
-  REX_KERNEL_STUB("XeKeysConsolePrivateKeySign");
-  return 0;
+namespace {
+
+#include "kernel/xboxkrnl/hosted_keys.inc"
+
+std::optional<std::array<u8, 5>> HostConsoleId();
+
+constexpr u32 kCertificateSize = 0x1A8;
+constexpr u32 kConsoleTypeRetail = 2;
+
+using Certificate = std::array<u8, kCertificateSize>;
+
+const XECRYPT_RSA* KeyOf(const u8* blob) { return reinterpret_cast<const XECRYPT_RSA*>(blob); }
+
+// The signature of a SHA1 hash, as retail 80109B98 forms it: the PKCS1 block (DwLe), swapped to
+// quadwords, the private operation, swapped back.
+bool SignPkcs1(const u8* hash, const u8* private_key, u8* signature) {
+  const u32 digits = KeyOf(private_key)->size;
+  std::array<be_u64, 0x20> block{};
+  ExCryptBnDwLePkcs1Format(hash, 0, reinterpret_cast<u8*>(block.data()), digits * 8);
+  ExCryptBnQw_SwapDwQwLeBe(reinterpret_cast<u64*>(block.data()),
+                           reinterpret_cast<u64*>(block.data()), digits);
+  if (!XeCryptBnQwNeRsaPrvCrypt_entry(MappedU64::FromHost(block.data()),
+                                      MappedU64::FromHost(block.data()),
+                                      GuestPtrT<XECRYPT_RSA>::FromHost(
+                                          const_cast<XECRYPT_RSA*>(KeyOf(private_key)))))
+    return false;
+  ExCryptBnQw_SwapDwQwLeBe(reinterpret_cast<u64*>(block.data()),
+                           reinterpret_cast<u64*>(signature), digits);
+  return true;
 }
 
-u32 XeKeysConsoleSignatureVerification_entry([[maybe_unused]] MappedVoid hash,
-                                             [[maybe_unused]] MappedVoid signature,
-                                             [[maybe_unused]] MappedVoid pubkey) {
-  REX_KERNEL_STUB("XeKeysConsoleSignatureVerification");
-  return 0;
+// Retail XeKeysPkcs1Verify (80109C10) with a public key: header and modulus.
+bool VerifyPkcs1(const u8* hash, const u8* signature, const XECRYPT_RSA* public_key) {
+  const u32 digits = public_key->size;
+  if (digits < 2 || digits > 0x20) return false;
+  std::array<be_u64, 0x20> block{};
+  ExCryptBnQw_SwapDwQwLeBe(reinterpret_cast<const u64*>(signature),
+                           reinterpret_cast<u64*>(block.data()), digits);
+  if (!XeCryptBnQwNeRsaPubCrypt_entry(MappedU64::FromHost(block.data()),
+                                      MappedU64::FromHost(block.data()),
+                                      GuestPtrT<XECRYPT_RSA>::FromHost(
+                                          const_cast<XECRYPT_RSA*>(public_key))))
+    return false;
+  ExCryptBnQw_SwapDwQwLeBe(reinterpret_cast<u64*>(block.data()),
+                           reinterpret_cast<u64*>(block.data()), digits);
+  return ExCryptBnDwLePkcs1Verify(hash, reinterpret_cast<const u8*>(block.data()), digits * 8);
 }
 
-REX_EXPORT_STUB(__imp__XeKeysGetConsoleCertificate);
+// The hosted console certificate (key vault key 0x36): console ID, retail type, the hosted console
+// public key, signed by the hosted master key over its first 0xA8 bytes.
+std::optional<Certificate> HostConsoleCertificate() {
+  const auto id = HostConsoleId();
+  if (!id) return std::nullopt;
+  Certificate cert{};
+  cert[0] = kCertificateSize >> 8;
+  cert[1] = kCertificateSize & 0xFF;
+  std::memcpy(cert.data() + 2, id->data(), id->size());
+  std::memcpy(cert.data() + 7, "X800000-000", 11);
+  const u32 type = kConsoleTypeRetail;
+  for (int i = 0; i < 4; ++i) cert[0x18 + i] = static_cast<u8>(type >> (24 - 8 * i));
+  std::memcpy(cert.data() + 0x1C, "01-01-26", 8);
+  // Public exponent and modulus, as the private key blob holds them.
+  std::memcpy(cert.data() + 0x24, kHostedConsolePrivateKey.data() + 4, 4);
+  std::memcpy(cert.data() + 0x28, kHostedConsolePrivateKey.data() + 0x10, 0x80);
+  u8 digest[0x14];
+  ExCryptSha(cert.data(), 0xA8, nullptr, 0, nullptr, 0, digest, sizeof(digest));
+  if (!SignPkcs1(digest, kHostedMasterPrivateKey.data(), cert.data() + 0xA8)) return std::nullopt;
+  return cert;
+}
+
+}  // namespace
+
+u32 XeKeysGetConsoleCertificate_entry(u32 output) {
+  const auto cert = HostConsoleCertificate();
+  if (!cert) return X_STATUS_UNSUCCESSFUL;
+  auto out = kernel::GetCurrent().GetGuestMemory().GetWritableSpan(output, kCertificateSize);
+  if (!out) return X_STATUS_ACCESS_VIOLATION;
+  std::memcpy(out->data(), cert->data(), cert->size());
+  return X_STATUS_SUCCESS;
+}
+
+/**
+ * Retail 80109B98: signs a 20-byte hash with the console private key (0x33) and writes the
+ * console certificate (0x1A8 bytes) followed by the 0x80-byte signature.
+ */
+u32 XeKeysConsolePrivateKeySign_entry(MappedVoid hash, MappedVoid signature) {
+  if (!hash || !signature) return X_STATUS_INVALID_PARAMETER;
+  const auto cert = HostConsoleCertificate();
+  if (!cert) return X_STATUS_UNSUCCESSFUL;
+  if (!SignPkcs1(hash.As<const u8*>(), kHostedConsolePrivateKey.data(),
+                 signature.As<u8*>() + kCertificateSize))
+    return X_STATUS_UNSUCCESSFUL;
+  std::memcpy(signature.As<u8*>(), cert->data(), cert->size());
+  return X_STATUS_SUCCESS;
+}
+
+/**
+ * Retail 8010BF20: TRUE when the certificate in the signature is signed by the master key and the
+ * hash by that certificate's key; same_console receives whether it is this console's certificate.
+ * The trusted master is the hosted one, so certificates from real consoles do not verify.
+ */
+u32 XeKeysConsoleSignatureVerification_entry(MappedVoid hash, MappedVoid signature,
+                                             u32 same_console) {
+  if (!hash || !signature) return 0;
+  const auto own = HostConsoleCertificate();
+  if (!own) return 0;
+  const u8* sig = signature.As<const u8*>();
+  if (same_console) {
+    const u32 same = std::memcmp(own->data(), sig, kCertificateSize) == 0 ? 1 : 0;
+    if (!kernel::GetCurrent().GetGuestMemory().Store(same_console, be_u32{same})) return 0;
+  }
+  u8 digest[0x14];
+  ExCryptSha(sig, 0xA8, nullptr, 0, nullptr, 0, digest, sizeof(digest));
+  if (!VerifyPkcs1(digest, sig + 0xA8, KeyOf(kHostedMasterPrivateKey.data()))) return 0;
+  struct {
+    XECRYPT_RSA header;
+    std::array<u8, 0x80> modulus;
+  } console_key{};
+  console_key.header.size = 0x10;
+  std::memcpy(&console_key.header.public_exponent, sig + 0x24, 4);
+  std::memcpy(console_key.modulus.data(), sig + 0x28, 0x80);
+  return VerifyPkcs1(hash.As<const u8*>(), sig + kCertificateSize, &console_key.header) ? 1 : 0;
+}
+
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhEqualBase);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhInvalBase);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhModExp);
@@ -1732,6 +1842,8 @@ REX_EXPORT(__imp__XeKeysHmacSha, rex::kernel::xboxkrnl::XeKeysHmacSha_entry)
 REX_EXPORT(__imp__XeKeysAesCbcUsingKey, rex::kernel::xboxkrnl::XeKeysAesCbcUsingKey_entry)
 REX_EXPORT(__imp__XeKeysObscureKey, rex::kernel::xboxkrnl::XeKeysObscureKey_entry)
 REX_EXPORT(__imp__XeKeysHmacShaUsingKey, rex::kernel::xboxkrnl::XeKeysHmacShaUsingKey_entry)
+REX_EXPORT(__imp__XeKeysGetConsoleCertificate,
+           rex::kernel::xboxkrnl::XeKeysGetConsoleCertificate_entry)
 REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
            rex::kernel::xboxkrnl::XeKeysConsolePrivateKeySign_entry)
 REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,

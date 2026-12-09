@@ -291,24 +291,18 @@ namespace xekeys_tests {
 using rex::test::Caller;
 using rex::test::KernelFixture;
 
-namespace {
-constexpr u32 kOutputSize = 0x100;
-}
-
-REX_TEST_CASE("xekeys: the console sign export returns 0 and leaves the output untouched",
+REX_TEST_CASE("xekeys: the console sign export writes certificate and signature, refuses null",
               "[kernel][crypt]") {
   KernelFixture fixture;
   fixture.RunOnGuestThread([](Caller& c) {
     const u32 hash = c.Alloc(0x14);
-    const u32 output = c.Alloc(kOutputSize);
-    for (u32 offset = 0; offset < kOutputSize; offset += 4) {
-      c.Store32(output + offset, 0xCDCDCDCD);
-    }
+    const u32 output = c.Alloc(0x228 + 4);
+    for (u32 offset = 0; offset < 0x22C; offset += 4) c.Store32(output + offset, 0xCDCDCDCD);
     CHECK(c.Kernel("XeKeysConsolePrivateKeySign", {hash, output}) == 0);
-    for (u32 offset = 0; offset < kOutputSize; offset += 4) {
-      CHECK(c.Load32(output + offset) == 0xCDCDCDCD);
-    }
-    CHECK(c.Kernel("XeKeysConsolePrivateKeySign", {hash, 0}) == 0);
+    CHECK((c.Load32(output) >> 16) == 0x1A8);
+    CHECK(c.Load32(output + 0x228) == 0xCDCDCDCD);  // nothing past the 0x80-byte signature
+    CHECK(c.Kernel("XeKeysConsolePrivateKeySign", {hash, 0}) != 0);
+    CHECK(c.Kernel("XeKeysConsolePrivateKeySign", {0, output}) != 0);
   });
 }
 
