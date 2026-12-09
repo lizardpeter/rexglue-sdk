@@ -1324,6 +1324,67 @@ u32 XeKeysHmacSha_entry(u32 key_num, MappedVoid inp_1, u32 inp_1_size, MappedVoi
   return X_STATUS_UNSUCCESSFUL;
 }
 
+namespace {
+
+// The key XeKeysObfuscate uses: key vault key 0x19 when roaming (the same on every retail
+// console), 0x17 otherwise (console-bound, which needs that console's key vault).
+const u8* ObfuscationKey(u32 roaming) { return roaming ? kKey19 : nullptr; }
+
+}  // namespace
+
+/**
+ * Retail 80109628. Output: a 16-byte truncated HMAC-SHA1 of confounder and data, an 8-byte random
+ * confounder, then the data; the confounder and data are RC4 encrypted with the truncated
+ * HMAC-SHA1 of that hash.
+ */
+u32 XeKeysObfuscate_entry(u32 roaming, u32 input, u32 input_size, u32 output, u32 output_size) {
+  const u8* key = ObfuscationKey(roaming);
+  if (!key) return X_STATUS_NOT_SUPPORTED;  // No console key vault for key 0x17.
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  const u64 total = u64{input_size} + 0x18;
+  auto in = memory.GetReadOnlySpan(input, input_size);
+  auto out = memory.GetWritableSpan(output, static_cast<u32>(total));
+  auto size = memory.GetWritableSpan(output_size, sizeof(be_u32));
+  if (total > 0xFFFFFFFFull || !in || !out || !size) return X_STATUS_ACCESS_VIOLATION;
+  auto* bytes = reinterpret_cast<u8*>(out->data());
+  std::memmove(bytes + 0x18, in->data(), input_size);
+  (void)memory.Store(output_size, be_u32{static_cast<u32>(total)});
+  if (!FillSystemEntropy(bytes + 0x10, 8)) return X_STATUS_UNSUCCESSFUL;
+  ExCryptHmacSha(key, 0x10, bytes + 0x10, static_cast<u32>(total - 0x10), nullptr, 0, nullptr, 0,
+                 bytes, 0x10);
+  u8 rc4_key[0x10];
+  ExCryptHmacSha(key, 0x10, bytes, 0x10, nullptr, 0, nullptr, 0, rc4_key, sizeof(rc4_key));
+  ExCryptRc4(rc4_key, sizeof(rc4_key), bytes + 0x10, static_cast<u32>(total - 0x10));
+  return X_STATUS_SUCCESS;
+}
+
+/** Retail 801096F8: the inverse; returns TRUE only when the hash matches. */
+u32 XeKeysUnObfuscate_entry(u32 roaming, u32 input, u32 input_size, u32 output, u32 output_size) {
+  if (input_size < 0x18) return 0;
+  const u8* key = ObfuscationKey(roaming);
+  if (!key) return 0;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  const u32 data_size = input_size - 0x18;
+  auto in = memory.GetReadOnlySpan(input, input_size);
+  auto out = memory.GetWritableSpan(output, data_size);
+  if (!in || !out || !memory.GetWritableSpan(output_size, sizeof(be_u32))) return 0;
+  std::array<u8, 0x18> head{};
+  std::memcpy(head.data(), in->data(), head.size());
+  auto* data = reinterpret_cast<u8*>(out->data());
+  std::memmove(data, reinterpret_cast<const u8*>(in->data()) + 0x18, data_size);
+  (void)memory.Store(output_size, be_u32{data_size});
+  u8 rc4_key[0x10];
+  ExCryptHmacSha(key, 0x10, head.data(), 0x10, nullptr, 0, nullptr, 0, rc4_key, sizeof(rc4_key));
+  EXCRYPT_RC4_STATE rc4;
+  ExCryptRc4Key(&rc4, rc4_key, sizeof(rc4_key));
+  ExCryptRc4Ecb(&rc4, head.data() + 0x10, 8);
+  ExCryptRc4Ecb(&rc4, data, data_size);
+  u8 digest[0x10];
+  ExCryptHmacSha(key, 0x10, head.data() + 0x10, 8, data, data_size, nullptr, 0, digest,
+                 sizeof(digest));
+  return std::memcmp(digest, head.data(), sizeof(digest)) == 0 ? 1 : 0;
+}
+
 static const u8 kKeyObfuscationKey[16] = {0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
                                           0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00};
 
@@ -1538,8 +1599,6 @@ REX_EXPORT_STUB(__imp__XeKeysDesCbc);
 REX_EXPORT_STUB(__imp__XeKeysSaveBootLoaderEx);
 REX_EXPORT_STUB(__imp__XeKeysDes2CbcUsingKey);
 REX_EXPORT_STUB(__imp__XeKeysDesCbcUsingKey);
-REX_EXPORT_STUB(__imp__XeKeysObfuscate);
-REX_EXPORT_STUB(__imp__XeKeysUnObfuscate);
 REX_EXPORT_STUB(__imp__XeKeysVerifyRSASignature);
 REX_EXPORT_STUB(__imp__XeKeysSaveSystemUpdate);
 REX_EXPORT_STUB(__imp__XeKeysLockSystemUpdate);
@@ -1593,6 +1652,8 @@ REX_EXPORT_STUB(__imp__XeCryptEccEcdsaVerifySignature);
 
 REX_EXPORT(__imp__XeKeysGetKey, rex::kernel::xboxkrnl::XeKeysGetKey_entry)
 REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
+REX_EXPORT(__imp__XeKeysObfuscate, rex::kernel::xboxkrnl::XeKeysObfuscate_entry)
+REX_EXPORT(__imp__XeKeysUnObfuscate, rex::kernel::xboxkrnl::XeKeysUnObfuscate_entry)
 
 REX_EXPORT(__imp__XeCryptRc4Key, rex::kernel::xboxkrnl::XeCryptRc4Key_entry)
 REX_EXPORT(__imp__XeCryptRc4Ecb, rex::kernel::xboxkrnl::XeCryptRc4Ecb_entry)

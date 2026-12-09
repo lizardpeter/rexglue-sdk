@@ -2719,3 +2719,29 @@ REX_TEST_CASE("metro_io_runtime: the hosted console ID is generated once and kep
     CHECK(c.Kernel("XeKeysGetConsoleID", {0, 0}) == 0);
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: roaming obfuscation round-trips XAM's Account record",
+              "[kernel][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // XAM's profile Account: 0x17C bytes in, 0x194 out (81686978).
+    const u32 plain = c.Alloc(0x17C), sealed = c.Alloc(0x194), opened = c.Alloc(0x17C);
+    const u32 sealed_size = c.Alloc(4), opened_size = c.Alloc(4);
+    for (u32 off = 0; off < 0x17C; off += 4) c.Store32(plain + off, 0x01020304u * (off + 1));
+    REQUIRE(c.Kernel("XeKeysObfuscate", {1, plain, 0x17C, sealed, sealed_size}) == 0);
+    CHECK(c.Load32(sealed_size) == 0x194);
+    bool differs = false;
+    for (u32 off = 0; off < 0x17C; off += 4)
+      differs |= c.Load32(sealed + 0x18 + off) != c.Load32(plain + off);
+    CHECK(differs);
+    REQUIRE(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x194, opened, opened_size}) == 1);
+    CHECK(c.Load32(opened_size) == 0x17C);
+    for (u32 off = 0; off < 0x17C; off += 4) CHECK(c.Load32(opened + off) == c.Load32(plain + off));
+    // Any changed byte fails the hash.
+    c.Store32(sealed + 0x100, c.Load32(sealed + 0x100) ^ 1);
+    CHECK(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x194, opened, opened_size}) == 0);
+    CHECK(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x17, opened, opened_size}) == 0);
+    // Console-bound obfuscation needs a console key vault, which the host does not have.
+    CHECK(c.Kernel("XeKeysObfuscate", {0, plain, 0x17C, sealed, sealed_size}) != 0);
+  });
+}
