@@ -352,8 +352,11 @@ void VirtualRouter::HandleUdp(const MacAddress& source_mac, u32 source, u32 dest
     return;
   }
   const auto payload = datagram.subspan(8, length - 8u);
+  // Broadcast and multicast (IGMP groups, UPnP discovery on 239.255.255.250) reach no host on
+  // the hosted network; they are not routed and not worth a warning.
   const bool broadcast = destination == 0xFFFFFFFF ||
-                         destination == (config_.gateway | ~config_.netmask);
+                         destination == (config_.gateway | ~config_.netmask) ||
+                         (destination >> 28) == 0xE;
   if (destination_port == kDhcpServerPort && (broadcast || destination == config_.gateway)) {
     HandleDhcp(source_mac, payload);
   } else if (destination == config_.gateway && destination_port == kDnsPort) {
