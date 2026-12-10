@@ -32,6 +32,8 @@ class VulkanSettings : public SettingOwner {
   REX_SETTING(bool, async_skip_incomplete_frames, true,
               "When async shader compilation is enabled, skip presenting frames that used "
               "placeholder pipelines to avoid visible flashing");
+  REX_SETTING(bool, frame_stats, false,
+              "Log the draws, copies and host fence waits of every guest frame (GPU_FRAME_STATS)");
   REX_SETTING(bool, submit_on_primary_buffer_end, true,
               "Submit command buffer when PM4 primary buffer ends");
   REX_SETTING(bool, dynamic_rendering, true,

@@ -2138,6 +2138,19 @@ void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
+  if (GetVulkanSettings().frame_stats.Get()) {
+    const auto now = std::chrono::steady_clock::now();
+    const double frame_ms =
+        std::chrono::duration<double, std::milli>(now - frame_stats_start_).count();
+    REXGPU_INFO(
+        "GPU_FRAME_STATS frame={} draws={} tess_draws={} copies={} indices={} fence_wait_ms={:.1f} "
+        "frame_ms={:.1f}",
+        frame_stats_frame_, frame_stats_.draws, frame_stats_.domain_draws, frame_stats_.copies,
+        frame_stats_.indices, frame_stats_.fence_wait_us / 1000.0, frame_ms);
+    frame_stats_start_ = now;
+  }
+  frame_stats_ = {};
+  ++frame_stats_frame_;
 
   if (!graphics_system_)
     return;
@@ -3431,6 +3444,8 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
   if (edram_mode == xenos::EDRAMMode::kCopy) {
     return IssueCopy();
   }
+  ++frame_stats_.draws;
+  frame_stats_.indices += index_count;
 
   bool surface_pitch_is_zero = regs.Get<xenos::reg::RB_SURFACE_INFO>().surface_pitch == 0;
 
@@ -3535,6 +3550,9 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
     }
     Shader::HostVertexShaderType host_vertex_shader_type =
         primitive_processing_result.host_vertex_shader_type;
+    if (Shader::IsHostVertexShaderTypeDomain(host_vertex_shader_type)) {
+      ++frame_stats_.domain_draws;
+    }
     if (host_vertex_shader_type != Shader::HostVertexShaderType::kVertex &&
         host_vertex_shader_type != Shader::HostVertexShaderType::kPointListAsTriangleStrip &&
         host_vertex_shader_type != Shader::HostVertexShaderType::kRectangleListAsTriangleStrip &&
@@ -4201,6 +4219,7 @@ bool VulkanCommandProcessor::IssueDrawMemexportReadbackFastPath(u32 total_size) 
 }
 
 bool VulkanCommandProcessor::IssueCopy() {
+  ++frame_stats_.copies;
 #if REXGPU_FINE_GRAINED_DRAW_SCOPES
   REX_PROFILE_SCOPE("gpu");
 #endif  // REXGPU_FINE_GRAINED_DRAW_SCOPES
@@ -4768,9 +4787,14 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
   size_t fences_total = submissions_in_flight_fences_.size();
   size_t fences_awaited = 0;
   if (await_submission > submission_completed_) {
+    const auto wait_start = std::chrono::steady_clock::now();
     VkResult wait_result =
         dfn.vkWaitForFences(device, static_cast<u32>(await_submission - submission_completed_),
                             submissions_in_flight_fences_.data(), VK_TRUE, UINT64_MAX);
+    frame_stats_.fence_wait_us += static_cast<u64>(
+        std::chrono::duration_cast<std::chrono::microseconds>(std::chrono::steady_clock::now() -
+                                                              wait_start)
+            .count());
     if (wait_result == VK_SUCCESS) {
       fences_awaited += await_submission - submission_completed_;
     } else {

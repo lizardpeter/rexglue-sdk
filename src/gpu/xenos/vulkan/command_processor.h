@@ -12,6 +12,7 @@
 #pragma once
 
 #include <array>
+#include <chrono>
 #include <climits>
 #include <cstdint>
 #include <deque>
@@ -519,6 +520,18 @@ class VulkanCommandProcessor : public CommandProcessor {
                                     VkWriteDescriptorSet* descriptor_set_writes_out);
 
   bool device_lost_ = false;
+
+  // Per guest frame counters for the frame_stats setting, reset at each swap.
+  struct FrameStats {
+    u32 draws = 0;
+    u32 domain_draws = 0;
+    u32 copies = 0;
+    u64 indices = 0;
+    u64 fence_wait_us = 0;
+  };
+  FrameStats frame_stats_;
+  u64 frame_stats_frame_ = 0;
+  std::chrono::steady_clock::time_point frame_stats_start_ = std::chrono::steady_clock::now();
 
   bool cache_clear_requested_ = false;
 
