@@ -102,3 +102,15 @@ REX_TEST_CASE("cctpm and cctph emit nothing", "[codegen][barrier]") {
     CHECK_FALSE(Contains(code, "Hint();"));
   }
 }
+
+// The simplified condition register forms, as the disassembler names them (cr1 bit 2 from cr0
+// bit 2): crmove = cror 6,2,2, crnot = crnor 6,2,2, crclr = crxor 6,6,6, crset = creqv 6,6,6.
+REX_TEST_CASE("simplified condition register forms are translated", "[codegen][cr]") {
+  const std::string move = EmitFunction("crmove", 0x4CC21382);
+  CHECK_FALSE(Contains(move, "Unimplemented"));
+  CHECK(Contains(move, "cr1.eq = ctx.cr0.eq;"));
+  const std::string inverted = EmitFunction("crnot", 0x4CC21042);
+  CHECK(Contains(inverted, "cr1.eq = !(ctx.cr0.eq);"));
+  CHECK(Contains(EmitFunction("crclr", 0x4CC63182), "cr1.eq = 0;"));
+  CHECK(Contains(EmitFunction("crset", 0x4CC63242), "cr1.eq = 1;"));
+}

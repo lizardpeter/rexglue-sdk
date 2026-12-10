@@ -71,6 +71,19 @@ void EmitCRBitOperation(BuilderContext& ctx, std::string_view op, bool invert_a 
   ctx.Println("\t{}.{} = {};", ctx.CR(cr_field_d), GetCRBitName(cr_bit_d), expr);
 }
 
+// The simplified forms the disassembler names on its own: crmove (cror d,a,a), crnot
+// (crnor d,a,a), crclr (crxor d,d,d) and crset (creqv d,d,d). Their result depends on the first
+// source bit only, or on nothing.
+void EmitCRBitAssign(BuilderContext& ctx, std::string_view value) {
+  const u32 cr_d = ctx.insn.operands[0];
+  ctx.Println("\t{}.{} = {};", ctx.CR(cr_d / 4), GetCRBitName(cr_d % 4), value);
+}
+
+std::string CRBitSource(BuilderContext& ctx) {
+  const u32 cr_a = ctx.insn.operands[1];
+  return std::format("{}.{}", ctx.CR(cr_a / 4), GetCRBitName(cr_a % 4));
+}
+
 }  // namespace
 
 template <>
@@ -499,6 +512,30 @@ bool Build<PPC_INST_CRORC>(BuilderContext& ctx) {
 template <>
 bool Build<PPC_INST_CRXOR>(BuilderContext& ctx) {
   EmitCRBitOperation(ctx, "^");
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRMOVE>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, CRBitSource(ctx));
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRNOT>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "!(" + CRBitSource(ctx) + ")");
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRCLR>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "0");
+  return true;
+}
+
+template <>
+bool Build<PPC_INST_CRSET>(BuilderContext& ctx) {
+  EmitCRBitAssign(ctx, "1");
   return true;
 }
 

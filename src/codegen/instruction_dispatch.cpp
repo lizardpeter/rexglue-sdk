@@ -103,6 +103,10 @@ static const std::unordered_map<int, Builder>& GetDispatchTable() {
       {PPC_INST_CROR, Build<PPC_INST_CROR>},
       {PPC_INST_CRORC, Build<PPC_INST_CRORC>},
       {PPC_INST_CRXOR, Build<PPC_INST_CRXOR>},
+      {PPC_INST_CRMOVE, Build<PPC_INST_CRMOVE>},
+      {PPC_INST_CRNOT, Build<PPC_INST_CRNOT>},
+      {PPC_INST_CRCLR, Build<PPC_INST_CRCLR>},
+      {PPC_INST_CRSET, Build<PPC_INST_CRSET>},
 
       {PPC_INST_CMPD, Build<PPC_INST_CMPD>},
       {PPC_INST_CMPDI, Build<PPC_INST_CMPDI>},

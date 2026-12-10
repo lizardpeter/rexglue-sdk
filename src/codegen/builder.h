@@ -155,6 +155,14 @@ template <>
 bool Build<PPC_INST_CRORC>(BuilderContext& ctx);
 template <>
 bool Build<PPC_INST_CRXOR>(BuilderContext& ctx);
+template <>
+bool Build<PPC_INST_CRMOVE>(BuilderContext& ctx);
+template <>
+bool Build<PPC_INST_CRNOT>(BuilderContext& ctx);
+template <>
+bool Build<PPC_INST_CRCLR>(BuilderContext& ctx);
+template <>
+bool Build<PPC_INST_CRSET>(BuilderContext& ctx);
 
 template <>
 bool Build<PPC_INST_EQV>(BuilderContext& ctx);
