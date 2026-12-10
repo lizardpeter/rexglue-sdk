@@ -2270,6 +2270,14 @@ REX_TEST_CASE("metro_io_runtime: genuine PIRS public verification and strict gue
     CHECK(c.Kernel("XeKeysGetKey",{0x39,key,0xfffffffc})==X_STATUS_ACCESS_VIOLATION);
     CHECK(c.Kernel("XeKeysGetKey",{0x39,length,length})==X_STATUS_INVALID_PARAMETER);
     CHECK(c.Load32(key)==0xA5A5A5A5u);
+    // The master public key (0x3C) comes from the same hypervisor table (HV + 0x11318).
+    c.Store32(length,0x110);
+    REQUIRE(c.Kernel("XeKeysGetKey",{0x3C,key,length})==0);
+    CHECK(c.Load32(key)==32);
+    CHECK(c.Load32(key+4)==3);
+    CHECK(c.Load32(key+16)==0xDD5F496Fu);
+    CHECK(c.Kernel("XeKeysGetKey",{0x3D,key,length})==X_STATUS_NOT_SUPPORTED);
+    c.Store32(length,0x110);
     REQUIRE(c.Kernel("XeKeysGetKey",{0x39,key,length})==0);
     CHECK(c.Load32(length)==0x110);
     CHECK(c.Load32(key)==32);
