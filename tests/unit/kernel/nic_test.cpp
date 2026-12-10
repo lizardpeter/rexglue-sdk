@@ -143,7 +143,7 @@ REX_TEST_CASE("hosted adapter attaches, transmits and receives in its DPC", "[ke
     CHECK(WaitFor([] { return g_links.load() == 1; }));
     CHECK(g_irql == 2);  // DISPATCH_LEVEL, as in the adapter's DPC
     // XNET_ETHERNET_LINK_ACTIVE | 100MBPS | FULL_DUPLEX, on the wired adapter (bit 0) only.
-    CHECK(c.Kernel("NicGetLinkState", {1}) == 0x0B);
+    CHECK(c.Kernel("NicGetLinkState", {1}) == 0x1000B);
     CHECK(c.Kernel("NicGetLinkState", {2}) == 0);
 
     const u32 value = c.Alloc(4), length = c.Alloc(4);

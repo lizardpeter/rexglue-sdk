@@ -23,7 +23,8 @@
  *   (NicSetUnicastAddress with 0) and a title stack the first (with 1).
  * - Callbacks run in the driver's DPC: receive(context, frame, length, 1, class) with a buffer
  *   valid only during the call, transmit-complete(context, packet), link-change(context).
- * - NicGetLinkState(adapters) answers XNET_ETHERNET_LINK_* bits. The MAC and its PHY start with
+ * - NicGetLinkState(adapters) answers XNET_ETHERNET_LINK_* bits, with 0x10000 once the link is
+ *   known. The MAC and its PHY start with
  *   the first attach, so the link is down until then and comes up afterwards with a link-change
  *   callback, as autonegotiation completes on the console. XNet configures IP (and starts DHCP)
  *   when it sees that change.
@@ -63,8 +64,10 @@ constexpr u32 kAttachInfoSize = 0x1C;
 constexpr u32 kOptionRecvFilter = 0x2731;
 constexpr u32 kOptionAdapters = 0x2733;
 constexpr u32 kMaxFrame = 1514;
-// XNET_ETHERNET_LINK_ACTIVE | XNET_ETHERNET_LINK_100MBPS | XNET_ETHERNET_LINK_FULL_DUPLEX
-constexpr u32 kLinkUp100Full = 0x01 | 0x02 | 0x08;
+// XNET_ETHERNET_LINK_ACTIVE | XNET_ETHERNET_LINK_100MBPS | XNET_ETHERNET_LINK_FULL_DUPLEX, and
+// 0x10000, which the retail driver sets once the PHY has reported the link (NicGetLinkState
+// 801056E0 keeps it from the MAC's state). XNet's DHCP timer (retail 8175F700) waits for it.
+constexpr u32 kLinkUp100Full = 0x10000 | 0x01 | 0x02 | 0x08;
 constexpr X_STATUS kStatusNoSuchDevice = 0xC000000E;
 
 constexpr MacAddress kBroadcast{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
