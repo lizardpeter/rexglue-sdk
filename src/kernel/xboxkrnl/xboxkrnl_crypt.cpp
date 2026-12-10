@@ -1619,29 +1619,60 @@ constexpr std::array<u8,0x110> MetroPirsPublicKey{{
     0x57, 0xA8, 0x68, 0xB4, 0x61, 0xF4, 0x1B, 0xC6, 0x8B, 0xE8, 0xD9, 0x20, 0xF2, 0x05, 0xE0, 0x70
 }};
 }
+namespace {
+std::optional<std::array<u8, 5>> HostConsoleId();
+std::optional<std::array<u8, kCertificateSize>> HostConsoleCertificate();
+
+// The console serial number (key 0x14): 12 decimal digits. The hosted console has no label, so the
+// digits come from its console ID and stay the same for the install.
+std::optional<std::array<u8, 12>> HostSerialNumber() {
+  const auto id = HostConsoleId();
+  if (!id) return std::nullopt;
+  u64 value = 0;
+  for (u8 b : *id) value = value << 8 | b;
+  const std::string text = std::format("{:012}", value % 1000000000000ull);
+  std::array<u8, 12> serial{};
+  std::memcpy(serial.data(), text.data(), serial.size());
+  return serial;
+}
+}  // namespace
+
+// The keys XAM reads: the PIRS key (0x39) and the master key (0x3C) the hypervisor holds, and the
+// hosted console's serial number (0x14), certificate (0x36) and XMACS public key (0x41).
 u32 XeKeysGetKey_entry(u32 id, u32 key_address, u32 length_address) {
-  // The public constant keys the hypervisor holds: PIRS (0x39) and the master key (0x3C).
-  const std::array<u8,0x110>* key=id==0x39u ? &MetroPirsPublicKey
-                                 : id==0x3Cu ? &MetroMasterPublicKey : nullptr;
-  if (!key) return X_STATUS_NOT_SUPPORTED;
+  std::vector<u8> value;
+  switch (id) {
+    case 0x14:
+      if (auto serial = HostSerialNumber()) value.assign(serial->begin(), serial->end());
+      else return X_STATUS_UNSUCCESSFUL;
+      break;
+    case 0x36:
+      if (auto cert = HostConsoleCertificate()) value.assign(cert->begin(), cert->end());
+      else return X_STATUS_UNSUCCESSFUL;
+      break;
+    case 0x39: value.assign(MetroPirsPublicKey.begin(), MetroPirsPublicKey.end()); break;
+    case 0x3C: value.assign(MetroMasterPublicKey.begin(), MetroMasterPublicKey.end()); break;
+    case 0x41: value.assign(kHostedXmacsPublicKey.begin(), kHostedXmacsPublicKey.end()); break;
+    default:
+      REXKRNL_WARN("XeKeysGetKey key {:02X} is not held by the hosted console", id);
+      return X_STATUS_NOT_SUPPORTED;
+  }
   auto& memory=::rex::kernel::GetCurrent().GetGuestMemory();
   if (!length_address || !memory.GetWritableSpan(length_address,sizeof(be_u32)))
     return X_STATUS_ACCESS_VIOLATION;
   const auto length=memory.Load<be_u32>(length_address);
   if (!length) return X_STATUS_ACCESS_VIOLATION;
-  // The observed original caller supplies exactly 272 bytes. Do not touch
+  // Every original caller supplies exactly the key's size. Do not touch
   // either output on a length mismatch or permit overlapping guest ranges.
-  if (static_cast<u32>(*length)!=key->size())
+  if (static_cast<u32>(*length)!=value.size())
     return X_STATUS_BUFFER_TOO_SMALL;
   if (!key_address) return X_STATUS_ACCESS_VIOLATION;
   if (u64{key_address}<u64{length_address}+sizeof(be_u32) &&
-      u64{length_address}<u64{key_address}+key->size())
+      u64{length_address}<u64{key_address}+value.size())
     return X_STATUS_INVALID_PARAMETER;
-  auto target=memory.GetWritableSpan(key_address,key->size());
+  auto target=memory.GetWritableSpan(key_address,static_cast<u32>(value.size()));
   if (!target) return X_STATUS_ACCESS_VIOLATION;
-  std::memcpy(target->data(),key->data(),key->size());
-  // Input length already exactly equals the output length. This does not
-  // assert that any resource signature is valid; retail must verify it.
+  std::memcpy(target->data(),value.data(),value.size());
   return X_STATUS_SUCCESS;
 }
 

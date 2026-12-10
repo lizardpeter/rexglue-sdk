@@ -2277,6 +2277,22 @@ REX_TEST_CASE("metro_io_runtime: genuine PIRS public verification and strict gue
     CHECK(c.Load32(key+4)==3);
     CHECK(c.Load32(key+16)==0xDD5F496Fu);
     CHECK(c.Kernel("XeKeysGetKey",{0x3D,key,length})==X_STATUS_NOT_SUPPORTED);
+    // The hosted XMACS public key (0x41): 2048-bit, exponent 65537.
+    REQUIRE(c.Kernel("XeKeysGetKey",{0x41,key,length})==0);
+    CHECK(c.Load32(key)==32);
+    CHECK(c.Load32(key+4)==0x10001);
+    // The serial number (0x14) is 12 decimal digits; the certificate (0x36) starts with its size.
+    const u32 serial=c.Alloc(0x1B0);
+    c.Store32(length,12);
+    REQUIRE(c.Kernel("XeKeysGetKey",{0x14,serial,length})==0);
+    for (u32 i=0;i<12;++i) {
+      const u8 digit=c.GetBase()[serial+i];
+      CHECK((digit>='0' && digit<='9'));
+    }
+    c.Store32(length,0x1A8);
+    REQUIRE(c.Kernel("XeKeysGetKey",{0x36,serial,length})==0);
+    CHECK(c.GetBase()[serial]==0x01);
+    CHECK(c.GetBase()[serial+1]==0xA8);
     c.Store32(length,0x110);
     REQUIRE(c.Kernel("XeKeysGetKey",{0x39,key,length})==0);
     CHECK(c.Load32(length)==0x110);
