@@ -23,11 +23,15 @@
  *   (NicSetUnicastAddress with 0) and a title stack the first (with 1).
  * - Callbacks run in the driver's DPC: receive(context, frame, length, 1, class) with a buffer
  *   valid only during the call, transmit-complete(context, packet), link-change(context).
- * - NicGetLinkState(adapters) answers XNET_ETHERNET_LINK_* bits.
+ * - NicGetLinkState(adapters) answers XNET_ETHERNET_LINK_* bits. The MAC and its PHY start with
+ *   the first attach, so the link is down until then and comes up afterwards with a link-change
+ *   callback, as autonegotiation completes on the console. XNet configures IP (and starts DHCP)
+ *   when it sees that change.
  * - NicGetOpt/NicSetOpt option 0x2731 is the receive filter, 0x2733 the attached adapters.
  */
 
 #include <algorithm>
+#include <atomic>
 #include <cstring>
 #include <memory>
 #include <mutex>
@@ -132,7 +136,8 @@ class HostedNic : public std::enable_shared_from_this<HostedNic> {
                  user.adapters, user.filter, user.context);
     if (user.adapters) {
       // The adapter negotiates its link after the attach and reports it like any change.
-      RunAtDispatch([user](ThreadState& thread, FunctionDispatcher& functions) {
+      RunAtDispatch([this, user](ThreadState& thread, FunctionDispatcher& functions) {
+        link_up_.store(true, std::memory_order_release);
         REXKRNL_INFO("NIC link up -> context={:08X}", user.context);
         u64 args[] = {user.context};
         functions.ExecuteTrap(&thread, user.link_changed, args, 1);
@@ -257,7 +262,9 @@ class HostedNic : public std::enable_shared_from_this<HostedNic> {
   }
 
   u32 LinkState(u32 adapters) const {
-    return (adapters & kAdapterWired) && Connected() ? kLinkUp100Full : 0;
+    return (adapters & kAdapterWired) && Connected() && link_up_.load(std::memory_order_acquire)
+               ? kLinkUp100Full
+               : 0;
   }
 
  private:
@@ -278,6 +285,7 @@ class HostedNic : public std::enable_shared_from_this<HostedNic> {
   TitleState& state_;
   mutable std::mutex mutex_;
   bool stopped_ = false;
+  std::atomic<bool> link_up_{false};
   std::unique_ptr<VirtualRouter> router_;
   std::vector<User> users_;
   std::array<MacAddress, 2> unicast_{};

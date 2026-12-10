@@ -135,12 +135,16 @@ REX_TEST_CASE("hosted adapter attaches, transmits and receives in its DPC", "[ke
     c.Store32(info + 0x10, transmitted);
     c.Store32(info + 0x14, link);
     c.Store32(info + 0x18, 0);
+    CHECK(c.Kernel("NicGetLinkState", {1}) == 0);  // down until an attach starts the adapter
     CHECK(c.Kernel("NicAttach", {info, user_out}) == 0);
     const u32 user = c.Load32(user_out);
     REQUIRE(user != 0);
     CHECK(c.Load32(user + 0x20) == 1);
     CHECK(WaitFor([] { return g_links.load() == 1; }));
     CHECK(g_irql == 2);  // DISPATCH_LEVEL, as in the adapter's DPC
+    // XNET_ETHERNET_LINK_ACTIVE | 100MBPS | FULL_DUPLEX, on the wired adapter (bit 0) only.
+    CHECK(c.Kernel("NicGetLinkState", {1}) == 0x0B);
+    CHECK(c.Kernel("NicGetLinkState", {2}) == 0);
 
     const u32 value = c.Alloc(4), length = c.Alloc(4);
     c.Store32(length, 4);

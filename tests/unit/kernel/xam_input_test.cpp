@@ -1274,10 +1274,10 @@ REX_TEST_CASE("metro_startup_status: native display identity and hosted wired li
   rex::test::KernelFixture fixture;
   fixture.RunOnGuestThread([](rex::test::Caller& c) {
     using namespace rex::kernel;
-    // XNET_ETHERNET_LINK_ACTIVE | 100MBPS | FULL_DUPLEX on the wired adapter (bit 0) only.
+    // No link before an attach starts the adapter.
     for (const u32 adapters : {0u,1u,5u,0xFFFFFFFFu,0x81B5B5E4u}) {
       CHECK(c.Kernel("HalGetCurrentAVPack",{adapters})==8);
-      CHECK(c.Kernel("NicGetLinkState",{adapters})==((adapters&1)?0x0Bu:0u));
+      CHECK(c.Kernel("NicGetLinkState",{adapters})==0);
     }
     // Options need an attached user.
     const u32 out=c.Alloc(16), size=c.Alloc(4);
