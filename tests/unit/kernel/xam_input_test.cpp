@@ -1269,24 +1269,26 @@ REX_TEST_CASE("metro_startup_status: typed missing optical device follows origin
   });
 }
 
-REX_TEST_CASE("metro_startup_status: native display identity and offline raw NIC",
+REX_TEST_CASE("metro_startup_status: native display identity and hosted wired link",
               "[kernel][metro_startup_status]") {
   rex::test::KernelFixture fixture;
   fixture.RunOnGuestThread([](rex::test::Caller& c) {
     using namespace rex::kernel;
-    for (const u32 residue : {0u,1u,5u,0xFFFFFFFFu,0x81B5B5E4u}) {
-      CHECK(c.Kernel("HalGetCurrentAVPack",{residue})==8);
-      CHECK(c.Kernel("NicGetLinkState",{residue})==0);
+    // XNET_ETHERNET_LINK_ACTIVE | 100MBPS | FULL_DUPLEX on the wired adapter (bit 0) only.
+    for (const u32 adapters : {0u,1u,5u,0xFFFFFFFFu,0x81B5B5E4u}) {
+      CHECK(c.Kernel("HalGetCurrentAVPack",{adapters})==8);
+      CHECK(c.Kernel("NicGetLinkState",{adapters})==((adapters&1)?0x0Bu:0u));
     }
+    // Options need an attached user.
     const u32 out=c.Alloc(16), size=c.Alloc(4);
     c.Store32(out,0xAABBCCDD);c.Store32(out+4,0x11223344);
     c.Store32(size,4);
-    CHECK(c.Kernel("NicGetOpt",{0,10035,out,size})==X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Kernel("NicGetOpt",{0,10035,out,size})==0xC000000Eu);
     CHECK(c.Load32(out)==0xAABBCCDD);
     CHECK(c.Load32(out+4)==0x11223344);
     CHECK(c.Load32(size)==4);
-    CHECK(c.Kernel("NicSetOpt",{0,10035,out,4})==X_STATUS_NOT_SUPPORTED);
-    CHECK(c.Kernel("NicGetOpt",{0,10035,0xFFFFFFFFu,0xFFFFFFFFu})==X_STATUS_NOT_SUPPORTED);
+    CHECK(c.Kernel("NicSetOpt",{0,10035,out,4})==0xC000000Eu);
+    CHECK(c.Kernel("NicGetOpt",{0,10035,0xFFFFFFFFu,0xFFFFFFFFu})==0xC000000Eu);
     CHECK(c.Load32(out)==0xAABBCCDD);
   });
 }

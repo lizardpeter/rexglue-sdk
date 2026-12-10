@@ -41,6 +41,18 @@ class REX_KERNEL_API KernelSettings final : public SettingOwner {
   REX_SETTING(std::string, console_id, "",
               "Console ID as 10 hex digits; empty uses one generated once and kept in the user root",
               kUntilLaunch);
+  // The hosted Ethernet adapter (the Nic* exports) and the router on the other end of its cable.
+  REX_SETTING(bool, network, true, "Connect the hosted Ethernet adapter to the hosted router",
+              kUntilLaunch);
+  REX_SETTING(std::string, mac_address, "",
+              "Ethernet address as 12 hex digits; empty uses one generated once and kept in the "
+              "user root",
+              kUntilLaunch);
+  REX_SETTING(std::string, live_host, "127.0.0.1",
+              "Host that receives the guest's datagrams to Xbox Live host names", kUntilLaunch);
+  REX_SETTING(i32, live_port_offset, 0,
+              "Added to each Xbox Live port on live_host (88 + offset, 3074 + offset)",
+              Range{-65535, 65535}, kUntilLaunch);
 
   KernelSettings();
 };

@@ -81,6 +81,8 @@ add_executable(
   kernel/identity_test.cpp
   kernel/interrupt_test.cpp
   kernel/dpc_test.cpp
+  kernel/virtual_router_test.cpp
+  kernel/nic_test.cpp
   kernel/notify_test.cpp
   kernel/fp_state_test.cpp
   kernel/tls_test.cpp

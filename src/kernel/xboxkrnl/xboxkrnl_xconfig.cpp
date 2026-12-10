@@ -13,7 +13,17 @@
 #include <rex/kernel/title_runtime.h>
 #include <rex/kernel/guest_memory.h>
 #include <array>
+#include <cctype>
+#include <cstring>
+#include <mutex>
+#include <optional>
+#include <string>
+#include <filesystem>
+#include <format>
+#include <fstream>
+#include <random>
 #include <span>
+#include <rex/path_settings.h>
 #include <rex/kernel/kernel_settings.h>
 #include <rex/logging/log_category.h>
 #include <rex/ppc/hook.h>
@@ -27,6 +37,60 @@
 namespace rex::kernel::xboxkrnl {
 
 namespace {
+
+using MacAddress = std::array<u8, 6>;
+
+std::optional<MacAddress> ParseMacAddress(std::string_view text) {
+  std::string digits;
+  for (char c : text)
+    if (std::isxdigit(static_cast<unsigned char>(c))) digits.push_back(c);
+    else if (c != ':' && c != '-' && !std::isspace(static_cast<unsigned char>(c))) return std::nullopt;
+  if (digits.size() != 12) return std::nullopt;
+  MacAddress mac{};
+  for (size_t i = 0; i < 6; ++i)
+    mac[i] = static_cast<u8>(std::stoul(digits.substr(i * 2, 2), nullptr, 16));
+  if (mac[0] & 1) return std::nullopt;  // a station address is never a group address
+  return mac;
+}
+
+// The hosted console's Ethernet address (XConfig secured setting 0x0001): the kernel.mac_address
+// setting, else the one kept in <user root>/mac_address, generated the first time as a locally
+// administered address. There is no factory key vault to read it from.
+std::optional<MacAddress> HostMacAddress() {
+  static std::mutex mutex;
+  static std::optional<MacAddress> cached;
+  std::lock_guard lock(mutex);
+  if (cached) return cached;
+  const std::string configured = kernel::GetCurrentState().GetKernelSettings().mac_address.Get();
+  if (!configured.empty()) {
+    cached = ParseMacAddress(configured);
+    if (!cached) REXKRNL_ERROR("kernel.mac_address '{}' is not an Ethernet station address", configured);
+    return cached;
+  }
+  const std::filesystem::path file = REX_PATHS().user_root.Get() / "mac_address";
+  if (std::ifstream in(file); in) {
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    cached = ParseMacAddress(text);
+    if (!cached) REXKRNL_ERROR("{} does not hold an Ethernet station address", file.string());
+    return cached;
+  }
+  std::random_device entropy;
+  MacAddress mac{};
+  for (auto& b : mac) b = static_cast<u8>(entropy());
+  mac[0] = static_cast<u8>((mac[0] & 0xFC) | 0x02);  // locally administered, individual
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream out(file, std::ios::trunc);
+  out << std::format("{:02X}{:02X}{:02X}{:02X}{:02X}{:02X}\n", mac[0], mac[1], mac[2], mac[3],
+                     mac[4], mac[5]);
+  if (!out.flush()) {
+    REXKRNL_ERROR("Ethernet address could not be kept in {}", file.string());
+    return std::nullopt;
+  }
+  cached = mac;
+  return cached;
+}
+
 struct ConsolePreference {
   rex::Setting<u32>* setting{};
   u16 bytes{};
@@ -62,7 +126,8 @@ bool ValidPreference(u16 selector, u32 value) {
 /**
  * Reads a console configuration setting.
  *
- * Category 0x0002 (secured) supports setting 0x0002 (AV region), reported as 0x1000 (USA/Canada).
+ * Category 0x0002 (secured) supports settings 0x0001 (Ethernet address, see HostMacAddress) and
+ * 0x0002 (AV region), reported as 0x1000 (USA/Canada).
  * Category 0x0003 (user) supports the settings
  * - 0x0001 to 0x0007 (time zone), reported as 0
  * - 0x0009 (language)
@@ -82,11 +147,18 @@ bool ValidPreference(u16 selector, u32 value) {
 X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer_size,
                              u16* required_size) {
   u16 setting_size = 0;
-  alignas(u32) u8 value[4];
+  alignas(u32) u8 value[6];
 
   switch (category) {
     case 0x0002:
       switch (setting) {
+        case 0x0001: {
+          const auto mac = HostMacAddress();
+          if (!mac) return X_STATUS_UNSUCCESSFUL;
+          setting_size = 6;
+          std::memcpy(value, mac->data(), 6);
+          break;
+        }
         case 0x0002:
           setting_size = 4;
           memory::store<be_u32>(value, 0x00001000);
@@ -184,7 +256,7 @@ u32 ExGetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u16 buffer_
   // Validate the optional size output before any mutation, even on errors.
   if (required_size_ptr && !guest.GetWritableSpan(required_size_ptr, sizeof(be_u16)))
     return X_STATUS_ACCESS_VIOLATION;
-  std::array<u8, 4> bytes{};
+  std::array<u8, 6> bytes{};
   u16 required_size = 0;
   X_STATUS result = ExGetXConfigSetting(category, setting,
                                        buffer ? bytes.data() : nullptr,

@@ -80,6 +80,15 @@ class Dispatcher final : public IOverlappedDispatcher, public IDPCQueue {
   /** Drains the DPC queue on the dispatch thread, standing in for the clock interrupt. */
   void PostDrain();
 
+  /**
+   * Runs host work on the dispatch thread as a DPC routine runs: at DISPATCH_LEVEL on the DPC
+   * stack, never at the same time as a queued DPC. The hosted devices that complete work in
+   * their own DPC on the console (the Ethernet adapter) call the guest from here.
+   *
+   * @param work Called with the dispatch thread's state.
+   */
+  void PostAtDispatchLevel(rex::MoveOnlyFunction<void(ThreadState&)> work);
+
   bool IsDispatchThread() const;
 
   /** Reports whether the dispatch thread runs. */

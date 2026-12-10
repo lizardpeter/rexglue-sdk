@@ -85,6 +85,9 @@ class IFileSystem;
 }  // namespace filesystem
 
 namespace kernel {
+namespace net {
+class HostedNic;
+}  // namespace net
 class APU;
 class Dispatcher;
 class FunctionDispatcher;
@@ -182,6 +185,9 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   /** The hosted console ID once read or generated (XeKeysGetConsoleID). */
   std::mutex console_id_mutex;
   std::optional<std::array<u8, 5>> console_id;
+  /** The hosted Ethernet adapter, created by the first NicAttach; stopped with the threads. */
+  std::mutex hosted_nic_mutex;
+  std::shared_ptr<net::HostedNic> hosted_nic;
 
   /**
    * @return The file system, null before Load.
@@ -316,6 +322,8 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
 
   kernel::IOverlappedDispatcher& GetOverlappedDispatcher();
   kernel::IDPCQueue& GetDPCQueue();
+  /** The dispatcher, which exists from setup until the title state is destroyed. */
+  kernel::Dispatcher& GetDispatcher() { return *dispatcher_; }
 
   u32 GetKernelGlobals() const { return kernel_guest_globals_; }
 

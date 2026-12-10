@@ -419,8 +419,14 @@ void kernel::TitleState::StopGuestThreads(std::chrono::milliseconds timeout,
   });
 }
 
+namespace net {
+void StopHostedNic(TitleState& state);
+}  // namespace net
+using net::StopHostedNic;
+
 void kernel::TitleState::StopThreads() {
   const auto timeout = std::chrono::milliseconds(GetRuntimeSettings().terminate_timeout_ms.Get());
+  StopHostedNic(*this);
   StopGuestThreads(timeout);
   if (dispatcher_) {
     dispatcher_->Stop(timeout);

@@ -98,6 +98,7 @@ set(REXKERNEL_SOURCES
     guest_stack.cpp
     process.cpp
     dispatcher.cpp
+    net/virtual_router.cpp
     notification_broadcaster.cpp
     object_table.cpp
     overlapped.cpp
@@ -126,6 +127,7 @@ set(REXKERNEL_SOURCES
     xboxkrnl/xboxkrnl_io.cpp
     xboxkrnl/xboxkrnl_io_info.cpp
     xboxkrnl/xboxkrnl_memory.cpp
+    xboxkrnl/xboxkrnl_nic.cpp
     xboxkrnl/xboxkrnl_stub.cpp
     xboxkrnl/xboxkrnl_module.cpp
     xboxkrnl/xboxkrnl_xex.cpp

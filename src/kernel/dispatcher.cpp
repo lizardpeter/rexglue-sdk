@@ -278,6 +278,35 @@ void Dispatcher::PostDrain() {
   Post([this] { Drain(); });
 }
 
+void Dispatcher::PostAtDispatchLevel(rex::MoveOnlyFunction<void(ThreadState&)> work) {
+  Post([this, work = std::move(work)]() mutable {
+    ThreadState* state = ThreadState::Get();
+    if (!state || !state->GetContext()->r13.u64 || !dpc_stack_top_) {
+      REXSYS_ERROR("Dispatch-level work has no guest thread or DPC stack");
+      return;
+    }
+    // The DPC stack is shared with queued DPCs, which hold draining_ while they run.
+    for (bool expected = false;
+         !draining_.compare_exchange_weak(expected, true, std::memory_order_acq_rel);
+         expected = false) {
+      rex::platform::SleepFor(std::chrono::microseconds(50));
+    }
+    t_draining = true;
+    auto* ctx = state->GetContext();
+    auto& pcr = *StateOf(runtime_).GetAddressSpace()->TranslateVirtual<X_KPCR*>(
+        static_cast<u32>(ctx->r13.u64));
+    const DPCImpersonationScope scope = BeginDPCImpersonation(pcr);
+    const u64 saved_r1 = ctx->r1.u64;
+    ctx->r1.u64 = dpc_stack_top_;
+    work(*state);
+    ctx->r1.u64 = saved_r1;
+    EndDPCImpersonation(pcr, scope);
+    t_draining = false;
+    draining_.store(false, std::memory_order_release);
+    Drain();  // DPCs the work queued while it ran at DISPATCH_LEVEL
+  });
+}
+
 bool Dispatcher::IsDispatchThread() const {
   return dispatch_thread_ && KernelThread::IsInThread() &&
          KernelThread::GetCallingThread()->GetHandle() == dispatch_thread_;
