@@ -15,6 +15,10 @@
 #pragma once
 
 #include <atomic>
+#include <thread>
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+#include <immintrin.h>
+#endif
 #include <bit>
 #include <cmath>
 #include <cstddef>
@@ -106,6 +110,24 @@ struct FPSCRPlatform {
 #else
 #error "Missing implementation for FPSCR."
 #endif
+
+/**
+ * The Xenon thread hints, which original busy waits issue while polling. db16cyc
+ * (or 31,31,31) delays the hardware thread about 16 cycles: on the host a pause hint.
+ */
+inline void DelayHint() {
+#if defined(__x86_64__) || defined(_M_X64) || defined(__i386__) || defined(_M_IX86)
+  _mm_pause();
+#elif defined(__aarch64__) || defined(_M_ARM64)
+  __asm__ __volatile__("yield");
+#endif
+}
+
+/**
+ * cctpl (or 1,1,1) lowers the hardware thread's priority so the other thread on the core
+ * runs: on the host the thread gives up its time slice to any other runnable thread.
+ */
+inline void LowerPriorityHint() { std::this_thread::yield(); }
 
 }  // namespace rex::ppc
 

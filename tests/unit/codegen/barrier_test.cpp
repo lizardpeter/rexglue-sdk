@@ -85,3 +85,20 @@ REX_TEST_CASE("eieio emits a sequentially consistent fence", "[codegen][barrier]
   CHECK(Contains(EmitFunction("eieio", kEieio),
                  "std::atomic_thread_fence(std::memory_order_seq_cst);"));
 }
+
+REX_TEST_CASE("cctpl gives up the host time slice", "[codegen][barrier]") {
+  // or 1,1,1: the original busy waits lower the hardware thread's priority.
+  CHECK(Contains(EmitFunction("cctpl", 0x7C210B78), "rex::ppc::LowerPriorityHint();"));
+}
+
+REX_TEST_CASE("db16cyc emits a host pause hint", "[codegen][barrier]") {
+  // or 31,31,31: a 16 cycle delay inside the original busy waits.
+  CHECK(Contains(EmitFunction("db16cyc", 0x7FFFFB78), "rex::ppc::DelayHint();"));
+}
+
+REX_TEST_CASE("cctpm and cctph emit nothing", "[codegen][barrier]") {
+  for (u32 hint : {0x7C421378u, 0x7C631B78u}) {
+    const std::string code = EmitFunction("cctpm", hint);
+    CHECK_FALSE(Contains(code, "Hint();"));
+  }
+}

@@ -89,15 +89,15 @@ bool Build<PPC_INST_EIEIO>(BuilderContext& ctx) {
 
 template <>
 bool Build<PPC_INST_DB16CYC>(BuilderContext& ctx) {
-  // Xenon 16 cycle delay hint, no effect in recompiled code
-  (void)ctx;
+  // Xenon 16 cycle delay, issued by original busy waits.
+  ctx.Println("\trex::ppc::DelayHint();");
   return true;
 }
 
 template <>
 bool Build<PPC_INST_CCTPL>(BuilderContext& ctx) {
-  // Xenon cache control thread priority low, no effect in recompiled code
-  (void)ctx;
+  // Xenon thread priority low: original busy waits let the other thread run.
+  ctx.Println("\trex::ppc::LowerPriorityHint();");
   return true;
 }
 
