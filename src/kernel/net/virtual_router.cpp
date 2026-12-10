@@ -120,6 +120,27 @@ struct WinsockScope {
 };
 #endif
 
+// A one-line description of a frame for the log.
+std::string Describe(std::span<const u8> frame) {
+  if (frame.size() < kEthernetHeader) return std::format("runt {} bytes", frame.size());
+  const u16 type = Load16(frame.data() + 12);
+  std::string text = std::format("{} -> {} type {:04X} {} bytes", Mac(MacAt(frame.data() + 6)),
+                                 Mac(MacAt(frame.data())), type, frame.size());
+  if (type == kEtherTypeIpv4 && frame.size() >= kEthernetHeader + 20) {
+    const u8* ip = frame.data() + kEthernetHeader;
+    text += std::format(" ip {} -> {} proto {}", Ip(Load32(ip + 12)), Ip(Load32(ip + 16)), ip[9]);
+    const size_t header = (ip[0] & 0xF) * 4u;
+    if ((ip[9] == kProtocolUdp || ip[9] == kProtocolTcp) &&
+        frame.size() >= kEthernetHeader + header + 4 && !(Load16(ip + 6) & 0x1FFF))
+      text += std::format(" ports {} -> {}", Load16(ip + header), Load16(ip + header + 2));
+  } else if (type == kEtherTypeArp && frame.size() >= kEthernetHeader + 28) {
+    const u8* arp = frame.data() + kEthernetHeader;
+    text += std::format(" arp op {} {} asks {}", Load16(arp + 6), Ip(Load32(arp + 14)),
+                        Ip(Load32(arp + 24)));
+  }
+  return text;
+}
+
 }  // namespace
 
 u16 InternetChecksum(std::span<const u8> data, u32 initial) {
@@ -209,6 +230,7 @@ u32 VirtualRouter::LeaseFor(const MacAddress& mac) {
 
 void VirtualRouter::Deliver(std::vector<u8> frame) {
   ++stats_.frames_out;
+  if (stats_.frames_out <= 200) REXKRNL_INFO("NET rx {}", Describe(frame));
   if (deliver_) deliver_(std::move(frame));
 }
 
@@ -216,6 +238,7 @@ void VirtualRouter::Transmit(std::span<const u8> frame) {
   std::unique_lock lock(mutex_);
   if (stopping_) return;
   ++stats_.frames_in;
+  if (stats_.frames_in <= 200) REXKRNL_INFO("NET tx {}", Describe(frame));
   if (frame.size() < kEthernetHeader) {
     ++stats_.dropped;
     return;

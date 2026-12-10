@@ -18,6 +18,7 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <vector>
 #include <filesystem>
 #include <format>
 #include <fstream>
@@ -91,6 +92,50 @@ std::optional<MacAddress> HostMacAddress() {
   return cached;
 }
 
+// The flash sectors XNet keeps in XConfig: the network settings (category 5, XnpLoadConfigParams)
+// and the machine account XMACS issued (category 4, XnpLoadMachineAccount), 0x1EC bytes each.
+// The hosted console keeps them in <user root>/xconfig; a sector never written reads as zeros,
+// as on a console that was never configured.
+constexpr u16 kXNetSectorSize = 0x1EC;
+
+bool IsXNetSector(u16 category, u16 setting) {
+  return (category == 4 || category == 5) && setting == 1;
+}
+
+std::filesystem::path XNetSectorPath(u16 category) {
+  return REX_PATHS().user_root.Get() / "xconfig" / std::format("category{}.bin", category);
+}
+
+std::mutex g_sector_mutex;
+
+std::vector<u8> ReadXNetSector(u16 category) {
+  std::lock_guard lock(g_sector_mutex);
+  std::vector<u8> sector(kXNetSectorSize, 0);
+  if (std::ifstream in(XNetSectorPath(category), std::ios::binary); in) {
+    in.read(reinterpret_cast<char*>(sector.data()), sector.size());
+    if (in.gcount() != static_cast<std::streamsize>(sector.size())) {
+      REXKRNL_ERROR("XConfig category {} sector is truncated; it reads as never written", category);
+      std::fill(sector.begin(), sector.end(), u8{0});
+    }
+  }
+  return sector;
+}
+
+bool WriteXNetSector(u16 category, std::span<const u8> sector) {
+  std::lock_guard lock(g_sector_mutex);
+  const auto path = XNetSectorPath(category);
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(sector.data()), sector.size());
+  if (!out.flush()) {
+    REXKRNL_ERROR("XConfig category {} sector could not be kept in {}", category, path.string());
+    return false;
+  }
+  REXKRNL_INFO("XConfig category {} sector saved", category);
+  return true;
+}
+
 struct ConsolePreference {
   rex::Setting<u32>* setting{};
   u16 bytes{};
@@ -147,9 +192,18 @@ bool ValidPreference(u16 selector, u32 value) {
 X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer_size,
                              u16* required_size) {
   u16 setting_size = 0;
-  alignas(u32) u8 value[6];
+  alignas(u32) u8 value[kXNetSectorSize];
 
   switch (category) {
+    case 0x0004:
+    case 0x0005:
+      if (setting != 1) {
+        REXKRNL_WARN("METRO_XCONFIG unsupported category=0x{:04X} setting=0x{:04X}", category, setting);
+        return X_STATUS_INVALID_PARAMETER_2;
+      }
+      setting_size = kXNetSectorSize;
+      if (buffer) std::memcpy(value, ReadXNetSector(category).data(), kXNetSectorSize);
+      break;
     case 0x0002:
       switch (setting) {
         case 0x0001: {
@@ -256,7 +310,7 @@ u32 ExGetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u16 buffer_
   // Validate the optional size output before any mutation, even on errors.
   if (required_size_ptr && !guest.GetWritableSpan(required_size_ptr, sizeof(be_u16)))
     return X_STATUS_ACCESS_VIOLATION;
-  std::array<u8, 6> bytes{};
+  std::array<u8, kXNetSectorSize> bytes{};
   u16 required_size = 0;
   X_STATUS result = ExGetXConfigSetting(category, setting,
                                        buffer ? bytes.data() : nullptr,
@@ -277,8 +331,16 @@ u32 ExGetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u16 buffer_
 }
 
 u32 ExSetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u32 buffer_size) {
-  // Only the six supported non-security user preferences can be written.
+  // XNet's two sectors and the six supported non-security user preferences can be written.
   // Unknown categories/keys fail explicitly instead of accepting a no-op.
+  if (IsXNetSector(category, setting)) {
+    if (buffer_size != kXNetSectorSize) return X_STATUS_INVALID_PARAMETER;
+    auto bytes = kernel::GetCurrent().GetGuestMemory().GetReadOnlySpan(buffer, kXNetSectorSize);
+    if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+    std::vector<u8> sector(kXNetSectorSize);
+    std::memcpy(sector.data(), bytes->data(), kXNetSectorSize);
+    return WriteXNetSector(category, sector) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  }
   if (category != 7) return X_STATUS_INVALID_PARAMETER_1;
   const auto pref = LookupConsolePreference(setting);
   if (!pref.setting) return X_STATUS_INVALID_PARAMETER_2;

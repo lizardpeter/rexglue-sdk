@@ -133,6 +133,7 @@ class HostedNic : public std::enable_shared_from_this<HostedNic> {
     if (user.adapters) {
       // The adapter negotiates its link after the attach and reports it like any change.
       RunAtDispatch([user](ThreadState& thread, FunctionDispatcher& functions) {
+        REXKRNL_INFO("NIC link up -> context={:08X}", user.context);
         u64 args[] = {user.context};
         functions.ExecuteTrap(&thread, user.link_changed, args, 1);
       });
@@ -241,7 +242,12 @@ class HostedNic : public std::enable_shared_from_this<HostedNic> {
         receive_buffer_ = *block;
       }
       for (const User& user : users) {
-        if (!(user.adapters & kAdapterWired) || !(user.filter & (1u << kind))) continue;
+        if (!(user.adapters & kAdapterWired) || !(user.filter & (1u << kind))) {
+          if (received_ <= 200)
+            REXKRNL_INFO("NIC frame class {} not accepted by user {:08X} filter {:02X}", kind,
+                         user.handle, user.filter);
+          continue;
+        }
         // The buffer is the adapter's: the stack copies what it keeps before returning.
         if (!memory.CopyTo(receive_buffer_, std::as_bytes(std::span(frame)))) return;
         u64 args[] = {user.context, receive_buffer_, frame.size(), 1, kind};
