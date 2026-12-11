@@ -2839,3 +2839,36 @@ REX_TEST_CASE("metro_io_runtime: only the system process records the last KDC ti
     CHECK(result == (type == 2 ? X_STATUS_SUCCESS : X_STATUS_ACCESS_DENIED));
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: Diffie-Hellman in the default 768-bit group",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 exponent = c.Alloc(0x60), output = c.Alloc(0x60), base = c.Alloc(0x60);
+    auto store8 = [&c](u32 address, u8 value) {
+      const u32 word = address & ~3u, shift = 8 * (3 - (address & 3));
+      c.Store32(word, (c.Load32(word) & ~(0xFFu << shift)) | (u32{value} << shift));
+    };
+    for (u32 i = 0; i < 0x60; ++i) store8(exponent + i, static_cast<u8>(i + 1));
+    REQUIRE(c.Kernel("XeCryptBnDwLeDhModExp", {0, exponent, output, 0}) == 1);
+    // pow(2, exponent, Oakley group 1 prime), little-endian.
+    const char* expected =
+        "44e07d10000a2b308c8f13ae8179565000cd33ae4dcb793b9d677d1922e275069e9ed262dad3c72a"
+        "ff744e71fc8c2651a5749e761b1c3dfceb3ff8e3a1aadc39043162f5a74425a91d493fc230bbc931"
+        "a0f77b20dce7b6788f4364c27a8eaf2c";
+    for (u32 i = 0; i < 0x60; ++i) {
+      const u32 byte = std::stoul(std::string(expected + i * 2, 2), nullptr, 16);
+      CHECK(c.Load8(output + i) == byte);
+    }
+    // An explicit base: 3^2 = 9.
+    for (u32 i = 0; i < 0x60; ++i) { store8(base + i, 0); store8(exponent + i, 0); }
+    store8(base, 3); store8(exponent, 2);
+    REQUIRE(c.Kernel("XeCryptBnDwLeDhModExp", {base, exponent, output, 0}) == 1);
+    CHECK(c.Load8(output) == 9);
+    for (u32 i = 1; i < 0x60; ++i) CHECK(c.Load8(output + i) == 0);
+    // Only 768- and 1024-bit groups.
+    const u32 group = c.Alloc(8 + 0x100);
+    c.Store32(group, 8);
+    CHECK(c.Kernel("XeCryptBnDwLeDhModExp", {base, exponent, output, group}) == 0);
+  });
+}

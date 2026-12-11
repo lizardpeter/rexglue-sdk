@@ -16,6 +16,7 @@
 #include <cctype>
 #include <string>
 #include <optional>
+#include <span>
 #include <mutex>
 #include <fstream>
 #include <format>
@@ -547,6 +548,76 @@ u32 XeCryptBnQwNeRsaPrvCrypt_entry(MappedU64 qw_a, MappedU64 qw_b, GuestPtrT<XEC
   residue_q.resize(digits, 0);
   AddNumber(result, residue_q);
   StoreNumber(result, qw_b);
+  return 1;
+}
+
+namespace {
+
+// The kernel's default Diffie-Hellman group (2015 kernel data 8005DDE8): the 768-bit Oakley
+// group 1 prime of RFC 2409, as quadwords from the least significant, and generator 2.
+constexpr u64 kOakleyGroup1[12] = {
+    0xFFFFFFFFFFFFFFFFull, 0xF44C42E9A63A3620ull, 0xE485B576625E7EC6ull, 0x4FE1356D6D51C245ull,
+    0x302B0A6DF25F1437ull, 0xEF9519B3CD3A431Bull, 0x514A08798E3404DDull, 0x020BBEA63B139B22ull,
+    0x29024E088A67CC74ull, 0xC4C6628B80DC1CD1ull, 0xC90FDAA22168C234ull, 0xFFFFFFFFFFFFFFFFull};
+
+Number LoadDwLe(std::span<const std::byte> bytes) {
+  Number number(bytes.size() / 8, 0);
+  for (size_t i = 0; i < number.size(); ++i)
+    for (size_t b = 0; b < 8; ++b)
+      number[i] |= u64{std::to_integer<u8>(bytes[i * 8 + b])} << (8 * b);
+  return number;
+}
+
+}  // namespace
+
+/**
+ * Raises a base to an exponent modulo a Diffie-Hellman group prime (2015 kernel 80150A38).
+ * Numbers are little-endian byte strings of the group's size.
+ *
+ * @param base The base, or null for the group's generator.
+ * @param exponent The exponent.
+ * @param output Receives the result.
+ * @param group The group: a big-endian size in quadwords (12 or 16), four bytes of padding, the
+ *     prime and the generator as quadword arrays; null for the default 768-bit Oakley group 1.
+ * @return 1 on success, 0 for an unsupported group or a bad address.
+ */
+u32 XeCryptBnDwLeDhModExp_entry(u32 base, u32 exponent, u32 output, u32 group) {
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  u32 digits = 12;
+  Number modulus(std::begin(kOakleyGroup1), std::end(kOakleyGroup1));
+  Number generator(12, 0);
+  generator[0] = 2;
+  if (group) {
+    const auto size = memory.Load<be_u32>(group);
+    if (!size) return 0;
+    digits = *size;
+    if (digits != 12 && digits != 16) return 0;
+    auto fields = memory.GetReadOnlySpan(group + 8, digits * 16);
+    if (!fields) return 0;
+    modulus.assign(digits, 0);
+    generator.assign(digits, 0);
+    for (u32 i = 0; i < digits * 2; ++i) {
+      u64 word = 0;
+      for (u32 b = 0; b < 8; ++b) word = word << 8 | std::to_integer<u8>((*fields)[i * 8 + b]);
+      (i < digits ? modulus[i] : generator[i - digits]) = word;
+    }
+  }
+  if (!(modulus[0] & 1)) return 0;
+  const u32 bytes = digits * 8;
+  auto exponent_bytes = memory.GetReadOnlySpan(exponent, bytes);
+  auto out = memory.GetWritableSpan(output, bytes);
+  if (!exponent_bytes || !out) return 0;
+  Number value = generator;
+  if (base) {
+    auto base_bytes = memory.GetReadOnlySpan(base, bytes);
+    if (!base_bytes) return 0;
+    value = LoadDwLe(*base_bytes);
+  }
+  const Montgomery context(modulus);
+  const Number result = context.Power(ReduceNumber(value, modulus), LoadDwLe(*exponent_bytes));
+  for (u32 i = 0; i < digits; ++i)
+    for (u32 b = 0; b < 8; ++b)
+      (*out)[i * 8 + b] = static_cast<std::byte>(result[i] >> (8 * b));
   return 1;
 }
 
@@ -1641,7 +1712,6 @@ u32 XeKeysConsoleSignatureVerification_entry(MappedVoid hash, MappedVoid signatu
 
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhEqualBase);
 REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhInvalBase);
-REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhModExp);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExp);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExpRoot);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeRsaKeyGen);
@@ -1955,6 +2025,7 @@ REX_EXPORT(__imp__XeCryptBnQwBeSigCreate, rex::kernel::xboxkrnl::XeCryptBnQwBeSi
 REX_EXPORT(__imp__XeCryptBnQwBeSigVerify, rex::kernel::xboxkrnl::XeCryptBnQwBeSigVerify_entry)
 REX_EXPORT(__imp__XeCryptBnQwBeSigFormat, rex::kernel::xboxkrnl::XeCryptBnQwBeSigFormat_entry)
 REX_EXPORT(__imp__XeCryptBnDwLePkcs1Verify, rex::kernel::xboxkrnl::XeCryptBnDwLePkcs1Verify_entry)
+REX_EXPORT(__imp__XeCryptBnDwLeDhModExp, rex::kernel::xboxkrnl::XeCryptBnDwLeDhModExp_entry)
 REX_EXPORT(__imp__XeCryptRandom, rex::kernel::xboxkrnl::XeCryptRandom_entry)
 REX_EXPORT(__imp__XeCryptDesParity, rex::kernel::xboxkrnl::XeCryptDesParity_entry)
 REX_EXPORT(__imp__XeCryptBnDw_Zero, rex::kernel::xboxkrnl::XeCryptBnDw_Zero_entry)
