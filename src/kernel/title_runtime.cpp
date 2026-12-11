@@ -223,6 +223,7 @@ Result<void> TitleRuntime::RunHostedXamLaunchHandshake() {
   constexpr u32 kTitleCallback = 0x816A0400;
   constexpr u32 kLoaderPeer = 0x8169CAB8;
   constexpr u32 kLoaderObjectSlot = 0x81A9F850;
+  constexpr u32 kLoaderTitleLoaded = 0x8169ED78;
   auto* caller = KernelThread::GetCallingThread();
   auto* dispatcher = state_->GetFunctionDispatcher();
   if (!caller || &caller->GetRuntime() != this || !caller->IsMainThread() ||
@@ -271,6 +272,63 @@ Result<void> TitleRuntime::RunHostedXamLaunchHandshake() {
                   next && *next == event + 8 && prev && *prev == event + 8);
       return Err(StatusError(X_STATUS_INVALID_PARAMETER));
     }
+  }
+
+  // The loader thread (816A0C90 -> 816A0980) loads the title image (8169EAB0), then runs the
+  // post-load step 8169ED78, then starts it (816A0930 -> XexStartExecutable with 816A0400) and
+  // runs the peer 8169CAB8. The hosted runtime has loaded the dashboard itself, so run XAM's own
+  // post-load step for it here, in the system process: it records the running title
+  // (CXamTitleLoader +0x28C) and its logon parameters (CTitleLogonParams::SetXexHeader from the
+  // executable's XEX header), which the Live logon reads as the title it logs on for.
+  if (!dispatcher->GetFunction(kLoaderTitleLoaded)) return Err(StatusError(X_STATUS_INVALID_PARAMETER));
+  {
+    auto block = memory.Allocate(0x1000, 0x1000, GuestProtect::kReadWrite, GuestHeap::kSystem);
+    if (!block) return Err(block.error());
+    struct OwnedBlock {
+      GuestMemory& memory;
+      u32 address;
+      ~OwnedBlock() { (void)memory.Free(address); }
+    } owned_block{memory, *block};
+    const u32 status = *block, started = *block + 4;
+    if (!memory.Store(status, be_u32{0}) || !memory.Store(started, be_u32{0}))
+      return Err(StatusError(X_STATUS_ACCESS_VIOLATION));
+    struct Completion {
+      u64 result = 0;
+      std::atomic<bool> done{false};
+    };
+    auto completion = std::make_shared<Completion>();
+    auto worker = std::make_unique<KernelThread>(*this, 0, 0,
+      [dispatcher, completion, loader, status, started, system_process]() -> int {
+        auto* current = KernelThread::GetCallingThread();
+        auto* thread = current->GetGuestObject<X_KTHREAD>();
+        if (!thread || static_cast<u32>(thread->process) != system_process) return 1;
+        u64 args[] = {loader, status, started};
+        completion->result = dispatcher->Execute(current->GetThreadState(), kLoaderTitleLoaded, args, 3);
+        completion->done.store(true, std::memory_order_release);
+        return 0;
+      }, system_process, true);
+    auto launched = threads.Launch(std::move(worker));
+    if (!launched) return Err(launched.error());
+    struct OwnedHandle {
+      IObjectTable& table;
+      X_HANDLE handle;
+      ~OwnedHandle() { CloseOwned(table, handle); }
+    } owned{GetObjectTable(), *launched};
+    u64 timeout = static_cast<u64>(-20LL * 10000000LL);
+    const auto waited = threads.GetObjectWaiter().WaitGuestObject(*launched, 0, 0, 0, &timeout);
+    if (waited != X_STATUS_SUCCESS) {
+      if (auto thread = threads.FindByHandle(*launched)) thread->RequestStop();
+      return Err(StatusError(waited));
+    }
+    const auto failure = memory.Load<be_u32>(status);
+    const auto title = memory.Load<be_u32>(loader + 0x28C);
+    REXSYS_INFO("METRO_GUIDE_LAUNCH original post-load step result={} status={:08X} title={:08X}",
+                static_cast<u32>(completion->result), failure ? static_cast<u32>(*failure) : 0u,
+                title ? static_cast<u32>(*title) : 0u);
+    if (!completion->done.load(std::memory_order_acquire) ||
+        static_cast<u32>(completion->result) == 0)
+      return Err(StatusError(failure && static_cast<u32>(*failure) ? static_cast<X_STATUS>(static_cast<u32>(*failure))
+                                                                   : X_STATUS_UNSUCCESSFUL));
   }
 
   struct Workers {
