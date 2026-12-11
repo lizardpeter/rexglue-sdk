@@ -136,6 +136,71 @@ bool WriteXNetSector(u16 category, std::span<const u8> sector) {
   return true;
 }
 
+// Flag words the system software reads and changes with ExReadModifyWriteXConfigSettingUlong:
+// the user retail flags (category 3, setting 0x0C; XAM and the dashboard test 0x40 for a
+// completed OOBE and 0x04 for an accepted Microsoft user notice, without which XAM turns a Live
+// logon into an offline one), the console retail extended flags (7, 0x0B) and the parental
+// control flags (3, 0x0F, one byte; 0 places no limit on Live access). They are kept in
+// <user root>/xconfig so the original code's changes last. The hosted console starts as one its
+// owner set up: OOBE completed and the notice accepted, no extended flags, no parental limits.
+struct FlagWord {
+  u16 category{};
+  u16 setting{};
+  u16 bytes{};
+  u32 initial{};
+};
+
+std::optional<FlagWord> LookupFlagWord(u16 category, u16 setting) {
+  if (category == 3 && setting == 0x0C) return FlagWord{3, 0x0C, 4, 0x44};
+  if (category == 3 && setting == 0x0F) return FlagWord{3, 0x0F, 1, 0};
+  if (category == 7 && setting == 0x0B) return FlagWord{7, 0x0B, 4, 0};
+  return std::nullopt;
+}
+
+std::filesystem::path FlagWordPath(const FlagWord& word) {
+  return REX_PATHS().user_root.Get() / "xconfig" /
+         std::format("category{}-setting{:02X}.bin", word.category, word.setting);
+}
+
+std::mutex g_flag_mutex;
+
+u32 ReadFlagWordLocked(const FlagWord& word) {
+  std::array<u8, 4> raw{};
+  if (std::ifstream in(FlagWordPath(word), std::ios::binary); in) {
+    in.read(reinterpret_cast<char*>(raw.data()), word.bytes);
+    if (in.gcount() == word.bytes) {
+      u32 value = 0;
+      for (u16 i = 0; i < word.bytes; ++i) value = (value << 8) | raw[i];
+      return value;
+    }
+    REXKRNL_ERROR("XConfig category {} setting 0x{:02X} is truncated; it reads as its initial value",
+                  word.category, word.setting);
+  }
+  return word.initial;
+}
+
+bool WriteFlagWordLocked(const FlagWord& word, u32 value) {
+  const auto path = FlagWordPath(word);
+  std::error_code ec;
+  std::filesystem::create_directories(path.parent_path(), ec);
+  std::array<u8, 4> raw{};
+  for (u16 i = 0; i < word.bytes; ++i)
+    raw[i] = static_cast<u8>(value >> (8 * (word.bytes - 1 - i)));
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  out.write(reinterpret_cast<const char*>(raw.data()), word.bytes);
+  if (!out.flush()) {
+    REXKRNL_ERROR("XConfig category {} setting 0x{:02X} could not be kept in {}", word.category,
+                  word.setting, path.string());
+    return false;
+  }
+  return true;
+}
+
+u32 ReadFlagWord(const FlagWord& word) {
+  std::lock_guard lock(g_flag_mutex);
+  return ReadFlagWordLocked(word);
+}
+
 struct ConsolePreference {
   rex::Setting<u32>* setting{};
   u16 bytes{};
@@ -178,7 +243,7 @@ bool ValidPreference(u16 selector, u32 value) {
  * - 0x0009 (language)
  * - 0x000A (video flags)
  * - 0x000B (audio flags)
- * - 0x000C (retail flags)
+ * - 0x000C (retail flags) and 0x000F (parental control flags), see FlagWord
  * - 0x000E (country)
  * - 0x0019 (PC flags), reported as 0x03 (XBLAllowed | XBLMembershipCreationAllowed)
  *
@@ -194,7 +259,12 @@ X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer
   u16 setting_size = 0;
   alignas(u32) u8 value[kXNetSectorSize];
 
-  switch (category) {
+  if (const auto word = LookupFlagWord(category, setting)) {
+    setting_size = word->bytes;
+    const u32 flags = ReadFlagWord(*word);
+    if (word->bytes == 1) value[0] = static_cast<u8>(flags);
+    else memory::store<be_u32>(value, flags);
+  } else switch (category) {
     case 0x0004:
     case 0x0005:
       if (setting != 1) {
@@ -245,10 +315,6 @@ X_STATUS ExGetXConfigSetting(u16 category, u16 setting, void* buffer, u16 buffer
         case 0x000B:
           setting_size = 4;
           memory::store<be_u32>(value, 0x00010001);
-          break;
-        case 0x000C:
-          setting_size = 4;
-          memory::store<be_u32>(value, 0x40);
           break;
         case 0x000E:
           setting_size = 1;
@@ -341,6 +407,16 @@ u32 ExSetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u32 buffer_
     std::memcpy(sector.data(), bytes->data(), kXNetSectorSize);
     return WriteXNetSector(category, sector) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
   }
+  if (const auto word = LookupFlagWord(category, setting)) {
+    if (buffer_size != word->bytes) return X_STATUS_INVALID_PARAMETER;
+    if (!buffer) return X_STATUS_INVALID_PARAMETER_3;
+    auto bytes = kernel::GetCurrent().GetGuestMemory().GetReadOnlySpan(buffer, word->bytes);
+    if (!bytes) return X_STATUS_ACCESS_VIOLATION;
+    u32 value = 0;
+    for (auto byte : *bytes) value = (value << 8) | std::to_integer<u8>(byte);
+    std::lock_guard lock(g_flag_mutex);
+    return WriteFlagWordLocked(*word, value) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+  }
   if (category != 7) return X_STATUS_INVALID_PARAMETER_1;
   const auto pref = LookupConsolePreference(setting);
   if (!pref.setting) return X_STATUS_INVALID_PARAMETER_2;
@@ -356,7 +432,25 @@ u32 ExSetXConfigSetting_entry(u16 category, u16 setting, u32 buffer, u32 buffer_
   return X_STATUS_SUCCESS;
 }
 
+// Reads a 4-byte flag setting, keeps the bits in and_mask and adds or_mask, as the kernel's
+// ExReadModifyWriteXConfigSettingUlong does. Only the flag words above can be changed this way.
+u32 ExReadModifyWriteXConfigSettingUlong_entry(u16 category, u16 setting, u32 and_mask,
+                                               u32 or_mask) {
+  const auto word = LookupFlagWord(category, setting);
+  if (!word) {
+    REXKRNL_WARN("METRO_XCONFIG unsupported flag word category=0x{:04X} setting=0x{:04X}",
+                 category, setting);
+    return X_STATUS_INVALID_PARAMETER_2;
+  }
+  if (word->bytes != 4) return X_STATUS_INVALID_PARAMETER;
+  std::lock_guard lock(g_flag_mutex);
+  const u32 value = (ReadFlagWordLocked(*word) & and_mask) | or_mask;
+  return WriteFlagWordLocked(*word, value) ? X_STATUS_SUCCESS : X_STATUS_UNSUCCESSFUL;
+}
+
 }  // namespace rex::kernel::xboxkrnl
 
+REX_EXPORT(__imp__ExReadModifyWriteXConfigSettingUlong,
+           rex::kernel::xboxkrnl::ExReadModifyWriteXConfigSettingUlong_entry)
 REX_EXPORT(__imp__ExGetXConfigSetting, rex::kernel::xboxkrnl::ExGetXConfigSetting_entry)
 REX_EXPORT(__imp__ExSetXConfigSetting, rex::kernel::xboxkrnl::ExSetXConfigSetting_entry)

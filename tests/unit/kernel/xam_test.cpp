@@ -428,3 +428,51 @@ REX_TEST_CASE("metro_xconfig: console preference widths and read-write round tri
     }
   });
 }
+
+#include <rex/path_settings.h>
+#include <filesystem>
+
+REX_TEST_CASE("metro_xconfig: flag words keep the original code's changes",
+              "[kernel][metro_xconfig]") {
+  rex::test::KernelFixture fixture;
+  // The flag words live in <user root>/xconfig; set aside any the test machine already has.
+  const auto folder=REX_PATHS().user_root.Get()/"xconfig";
+  const char* names[]={"category3-setting0C.bin","category3-setting0F.bin","category7-setting0B.bin"};
+  for (auto* name:names) {
+    std::error_code ec;
+    std::filesystem::rename(folder/name,folder/(std::string(name)+".test-saved"),ec);
+  }
+  fixture.RunOnGuestThread([](rex::test::Caller& c) {
+    using namespace rex::kernel;
+    const u32 buffer=c.Alloc(8);
+    auto get32=[&](u32 category,u32 setting) {
+      c.Store32(buffer,0xdeadbeef);
+      REQUIRE(c.Kernel("ExGetXConfigSetting",{category,setting,buffer,4,0})==0);
+      return c.Load32(buffer);
+    };
+    // A console set up through OOBE with the Microsoft user notice accepted.
+    CHECK(get32(3,0x0C)==0x44u);
+    CHECK(get32(7,0x0B)==0u);
+    c.Store32(buffer,0xdeadbeef);
+    REQUIRE(c.Kernel("ExGetXConfigSetting",{3,0x0F,buffer,1,0})==0);
+    CHECK(c.Load8(buffer)==0u);
+    // XamIsOobeCompleted-style clear and the dashboard's notice acceptance.
+    CHECK(c.Kernel("ExReadModifyWriteXConfigSettingUlong",{3,0x0C,0xFFFFFFFBu,0})==0);
+    CHECK(get32(3,0x0C)==0x40u);
+    CHECK(c.Kernel("ExReadModifyWriteXConfigSettingUlong",{3,0x0C,0xFFFFFFFBu,4})==0);
+    CHECK(get32(3,0x0C)==0x44u);
+    CHECK(c.Kernel("ExReadModifyWriteXConfigSettingUlong",{7,0x0B,0xFFFFFFFBu,4})==0);
+    CHECK(get32(7,0x0B)==4u);
+    c.Store32(buffer,0x00000001u);
+    CHECK(c.Kernel("ExSetXConfigSetting",{7,0x0B,buffer,4})==0);
+    CHECK(get32(7,0x0B)==1u);
+    CHECK(c.Kernel("ExReadModifyWriteXConfigSettingUlong",{3,0x0F,0,1})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("ExReadModifyWriteXConfigSettingUlong",{3,0x30,0,1})==X_STATUS_INVALID_PARAMETER_2);
+  });
+  CHECK(std::filesystem::exists(folder/"category3-setting0C.bin"));
+  for (auto* name:names) {
+    std::error_code ec;
+    std::filesystem::remove(folder/name,ec);
+    std::filesystem::rename(folder/(std::string(name)+".test-saved"),folder/name,ec);
+  }
+}
