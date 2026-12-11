@@ -1742,6 +1742,36 @@ std::optional<ConsoleId> HostConsoleId() {
 
 // Retail 80109010: the 5-byte ID from the console certificate (bytes 2 to 6), and optionally the
 // 12 characters "%011I64u%X" of (id >> 4, id & 0xF), without a terminator.
+// Security detection state. On a console the hypervisor keeps two 64-bit masks: the
+// security events it has detected (one bit per event, below 0x40) and the counter
+// measures that are active. XAM ANDs them (XamGetActiveCounterMeasures) and, when any
+// counter measure is active, turns a Live sign-in into an offline, machine-account-only
+// logon. The hosted console starts clean, as a console with no detections does; the
+// setters keep the 2015 kernel's contract (XeKeysSecuritySetDetected/SetActivated).
+namespace {
+std::atomic<u64> g_security_detected{0};
+std::atomic<u64> g_security_activated{0};
+}  // namespace
+
+u64 XeKeysSecurityGetDetected_entry() {
+  return g_security_detected.load(std::memory_order_acquire);
+}
+
+u64 XeKeysSecurityGetActivated_entry() {
+  return g_security_activated.load(std::memory_order_acquire);
+}
+
+u32 XeKeysSecuritySetDetected_entry(u32 event) {
+  if (event >= 0x40) return X_STATUS_INVALID_PARAMETER;
+  g_security_detected.fetch_or(u64{1} << event, std::memory_order_acq_rel);
+  return X_STATUS_SUCCESS;
+}
+
+u32 XeKeysSecuritySetActivated_entry(u64 mask) {
+  g_security_activated.store(mask, std::memory_order_release);
+  return X_STATUS_SUCCESS;
+}
+
 u32 XeKeysGetConsoleID_entry(u32 raw_address, u32 text_address) {
   const auto id = HostConsoleId();
   if (!id) return X_STATUS_UNSUCCESSFUL;
@@ -1782,10 +1812,6 @@ REX_EXPORT_STUB_RETURN(__imp__XeKeysExGetKey, rex::kernel::X_STATUS_NOT_SUPPORTE
 REX_EXPORT_STUB(__imp__XeKeysSecurityInitialize);
 REX_EXPORT_STUB(__imp__XeKeysSecurityLoadSettings);
 REX_EXPORT_STUB(__imp__XeKeysSecuritySaveSettings);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySetDetected);
-REX_EXPORT_STUB(__imp__XeKeysSecurityGetDetected);
-REX_EXPORT_STUB(__imp__XeKeysSecuritySetActivated);
-REX_EXPORT_STUB(__imp__XeKeysSecurityGetActivated);
 REX_EXPORT_STUB(__imp__XeKeysDvdAuthAP25InstallTable);
 REX_EXPORT_STUB(__imp__XeKeysDvdAuthAP25GetTableVersion);
 REX_EXPORT_STUB(__imp__XeKeysGetProtectedFlag);
@@ -1823,6 +1849,10 @@ REX_EXPORT_STUB(__imp__XeCryptEccEcdsaVerifySignature);
 
 REX_EXPORT(__imp__XeKeysGetKey, rex::kernel::xboxkrnl::XeKeysGetKey_entry)
 REX_EXPORT(__imp__XeKeysGetConsoleID, rex::kernel::xboxkrnl::XeKeysGetConsoleID_entry)
+REX_EXPORT(__imp__XeKeysSecurityGetDetected, rex::kernel::xboxkrnl::XeKeysSecurityGetDetected_entry)
+REX_EXPORT(__imp__XeKeysSecurityGetActivated, rex::kernel::xboxkrnl::XeKeysSecurityGetActivated_entry)
+REX_EXPORT(__imp__XeKeysSecuritySetDetected, rex::kernel::xboxkrnl::XeKeysSecuritySetDetected_entry)
+REX_EXPORT(__imp__XeKeysSecuritySetActivated, rex::kernel::xboxkrnl::XeKeysSecuritySetActivated_entry)
 REX_EXPORT(__imp__XeKeysObfuscate, rex::kernel::xboxkrnl::XeKeysObfuscate_entry)
 REX_EXPORT(__imp__XeKeysUnObfuscate, rex::kernel::xboxkrnl::XeKeysUnObfuscate_entry)
 

@@ -2800,3 +2800,21 @@ REX_TEST_CASE("metro_io_runtime: the hosted console signs and verifies package h
     CHECK(c.Load32(same) == 0);
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: security detection masks follow the kernel contract",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    // No counter measure is active on a console that has not been told to activate one,
+    // so XAM keeps a Live sign-in a Live sign-in.
+    CHECK(c.Kernel("XeKeysSecuritySetActivated",{0})==X_STATUS_SUCCESS);
+    CHECK(c.Kernel("XeKeysSecurityGetActivated",{})==0u);
+    CHECK(c.Kernel("XeKeysSecuritySetDetected",{0x40})==X_STATUS_INVALID_PARAMETER);
+    CHECK(c.Kernel("XeKeysSecuritySetDetected",{5})==X_STATUS_SUCCESS);
+    CHECK((c.Kernel("XeKeysSecurityGetDetected",{})&0x20u)==0x20u);
+    CHECK(c.Kernel("XeKeysSecuritySetActivated",{0x24})==X_STATUS_SUCCESS);
+    CHECK(c.Kernel("XeKeysSecurityGetActivated",{})==0x24u);
+    CHECK(c.Kernel("XeKeysSecuritySetActivated",{0})==X_STATUS_SUCCESS);
+  });
+}
