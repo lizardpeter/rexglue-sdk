@@ -2828,3 +2828,14 @@ REX_TEST_CASE("metro_io_runtime: security detection masks follow the kernel cont
     CHECK(c.Kernel("XeKeysSecuritySetActivated",{0})==X_STATUS_SUCCESS);
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: only the system process records the last KDC time",
+              "[kernel][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    using namespace rex::kernel;
+    const u32 type = c.Kernel("KeGetCurrentProcessType", {});
+    const u32 result = c.Kernel("XexSetLastKdcTime", {0x01DB4C2A12345678ull});
+    CHECK(result == (type == 2 ? X_STATUS_SUCCESS : X_STATUS_ACCESS_DENIED));
+  });
+}

@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <atomic>
 #include <rex/logging/log_category.h>
 #include "kernel/categories.h"
 #include <rex/ppc/hook.h>
@@ -232,6 +233,27 @@ u32 XexLoadImageHeaders_entry(MappedString path, [[maybe_unused]] MappedVoid hea
   return X_STATUS_NOT_IMPLEMENTED;
 }
 
+u32 KeGetCurrentProcessType_entry();
+
+namespace {
+// The time of the last Kerberos KDC reply, which XNet records after verifying a ticket reply.
+std::atomic<u64> g_last_kdc_time{0};
+}  // namespace
+
+/**
+ * Records the time of the last KDC reply (2015 kernel 800A2228). Only the system process may
+ * set it.
+ *
+ * @param time The KDC time, in 100 ns units since 1601.
+ * @return X_STATUS_SUCCESS, or X_STATUS_ACCESS_DENIED outside the system process.
+ */
+u32 XexSetLastKdcTime_entry(u64 time) {
+  constexpr u32 kSystemProcess = 2;
+  if (KeGetCurrentProcessType_entry() != kSystemProcess) return X_STATUS_ACCESS_DENIED;
+  g_last_kdc_time.store(time, std::memory_order_release);
+  return X_STATUS_SUCCESS;
+}
+
 }  // namespace rex::kernel::xboxkrnl
 
 REX_EXPORT(__imp__XexCheckExecutablePrivilege,
@@ -262,7 +284,7 @@ REX_EXPORT_STUB(__imp__XexActivationVerifyOwnership);
 REX_EXPORT_STUB(__imp__XexDisableVerboseDbgPrint);
 REX_EXPORT_STUB(__imp__XexImportTraceEnable);
 REX_EXPORT_STUB(__imp__XexSetExecutablePrivilege);
-REX_EXPORT_STUB(__imp__XexSetLastKdcTime);
+REX_EXPORT(__imp__XexSetLastKdcTime, rex::kernel::xboxkrnl::XexSetLastKdcTime_entry)
 REX_EXPORT_STUB(__imp__XexTransformImageKey);
 REX_EXPORT_STUB(__imp__XexShimDisable);
 REX_EXPORT_STUB(__imp__XexShimEnable);
