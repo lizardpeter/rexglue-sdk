@@ -2765,8 +2765,18 @@ REX_TEST_CASE("metro_io_runtime: roaming obfuscation round-trips XAM's Account r
     c.Store32(sealed + 0x100, c.Load32(sealed + 0x100) ^ 1);
     CHECK(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x194, opened, opened_size}) == 0);
     CHECK(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x17, opened, opened_size}) == 0);
-    // Console-bound obfuscation needs a console key vault, which the host does not have.
-    CHECK(c.Kernel("XeKeysObfuscate", {0, plain, 0x17C, sealed, sealed_size}) != 0);
+    // Console-bound obfuscation uses the hosted console's own key: it round-trips on this
+    // console and does not open as roaming data.
+    REQUIRE(c.Kernel("XeKeysObfuscate", {0, plain, 0x17C, sealed, sealed_size}) == 0);
+    CHECK(c.Kernel("XeKeysUnObfuscate", {1, sealed, 0x194, opened, opened_size}) == 0);
+    REQUIRE(c.Kernel("XeKeysUnObfuscate", {0, sealed, 0x194, opened, opened_size}) == 1);
+    for (u32 off = 0; off < 0x17C; off += 4) CHECK(c.Load32(opened + off) == c.Load32(plain + off));
+    // XNet seals the machine account with an HMAC keyed by the same console key (0x17).
+    const u32 digest = c.Alloc(0x14), again = c.Alloc(0x14);
+    REQUIRE(c.Kernel("XeKeysHmacSha", {0x17, plain, 8, 0, 0, 0, 0, digest, 0x14}) == 0);
+    REQUIRE(c.Kernel("XeKeysHmacSha", {0x17, plain, 8, 0, 0, 0, 0, again, 0x14}) == 0);
+    for (u32 off = 0; off < 0x14; off += 4) CHECK(c.Load32(digest + off) == c.Load32(again + off));
+    CHECK(c.Kernel("XeKeysHmacSha", {0x18, plain, 8, 0, 0, 0, 0, digest, 0x14}) != 0);
   });
 }
 

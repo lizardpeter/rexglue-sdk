@@ -1306,12 +1306,65 @@ u32 XeCryptHmacShaVerify_entry(MappedVoid key, u32 key_size, MappedVoid inp_1, u
 static const u8 kKey19[] = {0xE1, 0xBC, 0x15, 0x9C, 0x73, 0xB1, 0xEA, 0xE9,
                             0xAB, 0x31, 0x70, 0xF3, 0xAD, 0x47, 0xEB, 0xF3};
 
+// Key vault key 0x17 is the console's own 16-byte secret: XNet keeps the machine account sealed
+// with it (HMAC-SHA keyed by 0x17, then RC4) and XeKeysObfuscate binds data to the console with
+// it. The hosted console has no key vault, so it keeps its own secret in <user root>/console_key,
+// generated from system entropy the first time, as the console ID is.
+std::optional<std::array<u8, 16>> HostConsoleKey() {
+  auto& state = kernel::GetCurrentState();
+  std::lock_guard lock(state.console_key_mutex);
+  auto& cached = state.console_key;
+  if (cached) return cached;
+  const std::filesystem::path file = REX_PATHS().user_root.Get() / "console_key";
+  if (std::ifstream in(file); in) {
+    std::string text((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+    while (!text.empty() && std::isspace(static_cast<unsigned char>(text.back()))) text.pop_back();
+    std::array<u8, 16> key{};
+    bool valid = text.size() == 32;
+    for (size_t i = 0; valid && i < 32; ++i) {
+      const char c = text[i];
+      const int digit = c >= '0' && c <= '9' ? c - '0'
+                        : c >= 'A' && c <= 'F' ? c - 'A' + 10
+                        : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+      if (digit < 0) valid = false;
+      else key[i / 2] = static_cast<u8>(key[i / 2] << 4 | digit);
+    }
+    if (!valid) {
+      REXKRNL_ERROR("{} does not hold 32 hex digits", file.string());
+      return std::nullopt;
+    }
+    cached = key;
+    return cached;
+  }
+  std::array<u8, 16> key{};
+  if (!FillSystemEntropy(key.data(), key.size())) {
+    REXKRNL_ERROR("console key: system entropy failure");
+    return std::nullopt;
+  }
+  std::error_code ec;
+  std::filesystem::create_directories(file.parent_path(), ec);
+  std::ofstream out(file, std::ios::trunc);
+  for (u8 byte : key) out << std::format("{:02X}", byte);
+  out << '\n';
+  if (!out.flush()) {
+    REXKRNL_ERROR("console key could not be kept in {}", file.string());
+    return std::nullopt;
+  }
+  REXKRNL_INFO("generated the console key in {}", file.string());
+  cached = key;
+  return cached;
+}
+
 u32 XeKeysHmacSha_entry(u32 key_num, MappedVoid inp_1, u32 inp_1_size, MappedVoid inp_2,
                         u32 inp_2_size, MappedVoid inp_3, u32 inp_3_size, MappedVoid out,
                         u32 out_size) {
   const u8* key = nullptr;
+  std::optional<std::array<u8, 16>> console_key;
   if (key_num == 0x19) {
     key = kKey19;
+  } else if (key_num == 0x17) {
+    console_key = HostConsoleKey();
+    if (console_key) key = console_key->data();
   }
 
   if (key) {
@@ -1327,8 +1380,13 @@ u32 XeKeysHmacSha_entry(u32 key_num, MappedVoid inp_1, u32 inp_1_size, MappedVoi
 namespace {
 
 // The key XeKeysObfuscate uses: key vault key 0x19 when roaming (the same on every retail
-// console), 0x17 otherwise (console-bound, which needs that console's key vault).
-const u8* ObfuscationKey(u32 roaming) { return roaming ? kKey19 : nullptr; }
+// console), 0x17 otherwise (this console's own key).
+std::optional<std::array<u8, 16>> ObfuscationKey(u32 roaming) {
+  if (!roaming) return HostConsoleKey();
+  std::array<u8, 16> key{};
+  std::memcpy(key.data(), kKey19, key.size());
+  return key;
+}
 
 }  // namespace
 
@@ -1338,8 +1396,9 @@ const u8* ObfuscationKey(u32 roaming) { return roaming ? kKey19 : nullptr; }
  * HMAC-SHA1 of that hash.
  */
 u32 XeKeysObfuscate_entry(u32 roaming, u32 input, u32 input_size, u32 output, u32 output_size) {
-  const u8* key = ObfuscationKey(roaming);
-  if (!key) return X_STATUS_NOT_SUPPORTED;  // No console key vault for key 0x17.
+  const auto key_bytes = ObfuscationKey(roaming);
+  if (!key_bytes) return X_STATUS_UNSUCCESSFUL;
+  const u8* key = key_bytes->data();
   auto& memory = kernel::GetCurrent().GetGuestMemory();
   const u64 total = u64{input_size} + 0x18;
   auto in = memory.GetReadOnlySpan(input, input_size);
@@ -1361,8 +1420,9 @@ u32 XeKeysObfuscate_entry(u32 roaming, u32 input, u32 input_size, u32 output, u3
 /** Retail 801096F8: the inverse; returns TRUE only when the hash matches. */
 u32 XeKeysUnObfuscate_entry(u32 roaming, u32 input, u32 input_size, u32 output, u32 output_size) {
   if (input_size < 0x18) return 0;
-  const u8* key = ObfuscationKey(roaming);
-  if (!key) return 0;
+  const auto key_bytes = ObfuscationKey(roaming);
+  if (!key_bytes) return 0;
+  const u8* key = key_bytes->data();
   auto& memory = kernel::GetCurrent().GetGuestMemory();
   const u32 data_size = input_size - 0x18;
   auto in = memory.GetReadOnlySpan(input, input_size);
@@ -1740,8 +1800,6 @@ std::optional<ConsoleId> HostConsoleId() {
 
 }  // namespace
 
-// Retail 80109010: the 5-byte ID from the console certificate (bytes 2 to 6), and optionally the
-// 12 characters "%011I64u%X" of (id >> 4, id & 0xF), without a terminator.
 // Security detection state. On a console the hypervisor keeps two 64-bit masks: the
 // security events it has detected (one bit per event, below 0x40) and the counter
 // measures that are active. XAM ANDs them (XamGetActiveCounterMeasures) and, when any
@@ -1772,6 +1830,8 @@ u32 XeKeysSecuritySetActivated_entry(u64 mask) {
   return X_STATUS_SUCCESS;
 }
 
+// Retail 80109010: the 5-byte ID from the console certificate (bytes 2 to 6), and optionally the
+// 12 characters "%011I64u%X" of (id >> 4, id & 0xF), without a terminator.
 u32 XeKeysGetConsoleID_entry(u32 raw_address, u32 text_address) {
   const auto id = HostConsoleId();
   if (!id) return X_STATUS_UNSUCCESSFUL;

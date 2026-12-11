@@ -185,6 +185,9 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   /** The hosted console ID once read or generated (XeKeysGetConsoleID). */
   std::mutex console_id_mutex;
   std::optional<std::array<u8, 5>> console_id;
+  /** The hosted console's own key vault key 0x17 once read or generated. */
+  std::mutex console_key_mutex;
+  std::optional<std::array<u8, 16>> console_key;
   /** The hosted Ethernet adapter, created by the first NicAttach; stopped with the threads. */
   std::mutex hosted_nic_mutex;
   std::shared_ptr<net::HostedNic> hosted_nic;
