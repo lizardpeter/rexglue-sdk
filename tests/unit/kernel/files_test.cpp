@@ -2866,6 +2866,15 @@ REX_TEST_CASE("metro_io_runtime: Diffie-Hellman in the default 768-bit group",
     REQUIRE(c.Kernel("XeCryptBnDwLeDhModExp", {base, exponent, output, 0}) == 1);
     CHECK(c.Load8(output) == 9);
     for (u32 i = 1; i < 0x60; ++i) CHECK(c.Load8(output + i) == 0);
+    // A public value must lie strictly between 1 and the prime minus 1; 9 is fine, 1 is not.
+    CHECK(c.Kernel("XeCryptBnDwLeDhInvalBase", {output, 0}) == 0);
+    store8(base, 1);
+    CHECK(c.Kernel("XeCryptBnDwLeDhInvalBase", {base, 0}) == 1);
+    // The generator is 2.
+    CHECK(c.Kernel("XeCryptBnDwLeDhEqualBase", {base, 0}) == 0);
+    store8(base, 2);
+    CHECK(c.Kernel("XeCryptBnDwLeDhEqualBase", {base, 0}) == 1);
+    CHECK(c.Kernel("XeCryptBnDwLeDhInvalBase", {base, 0}) == 0);
     // Only 768- and 1024-bit groups.
     const u32 group = c.Alloc(8 + 0x100);
     c.Store32(group, 8);

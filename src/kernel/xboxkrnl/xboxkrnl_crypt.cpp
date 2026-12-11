@@ -581,27 +581,78 @@ Number LoadDwLe(std::span<const std::byte> bytes) {
  *     prime and the generator as quadword arrays; null for the default 768-bit Oakley group 1.
  * @return 1 on success, 0 for an unsupported group or a bad address.
  */
+struct DhGroup {
+  Number modulus;
+  Number generator;
+};
+
+// Reads a Diffie-Hellman group (null for the default Oakley group 1); none for an unsupported
+// size or a bad address.
+std::optional<DhGroup> LoadDhGroup(u32 group) {
+  DhGroup result{Number(std::begin(kOakleyGroup1), std::end(kOakleyGroup1)), Number(12, 0)};
+  result.generator[0] = 2;
+  if (!group) return result;
+  auto& memory = kernel::GetCurrent().GetGuestMemory();
+  const auto size = memory.Load<be_u32>(group);
+  if (!size) return std::nullopt;
+  const u32 digits = *size;
+  if (digits != 12 && digits != 16) return std::nullopt;
+  auto fields = memory.GetReadOnlySpan(group + 8, digits * 16);
+  if (!fields) return std::nullopt;
+  result.modulus.assign(digits, 0);
+  result.generator.assign(digits, 0);
+  for (u32 i = 0; i < digits * 2; ++i) {
+    u64 word = 0;
+    for (u32 b = 0; b < 8; ++b) word = word << 8 | std::to_integer<u8>((*fields)[i * 8 + b]);
+    (i < digits ? result.modulus[i] : result.generator[i - digits]) = word;
+  }
+  return result;
+}
+
+std::optional<Number> LoadDwLeValue(u32 address, size_t digits) {
+  auto bytes = kernel::GetCurrent().GetGuestMemory().GetReadOnlySpan(address, digits * 8);
+  if (!bytes) return std::nullopt;
+  return LoadDwLe(*bytes);
+}
+
+/**
+ * Whether a Diffie-Hellman public value is unusable (2015 kernel 80150AF8): anything but
+ * 1 < value < prime - 1.
+ *
+ * @param value The value, little-endian, the group's size.
+ * @param group The group, or null for the default 768-bit group.
+ * @return 1 when the value is invalid or the group unsupported, otherwise 0.
+ */
+u32 XeCryptBnDwLeDhInvalBase_entry(u32 value, u32 group) {
+  const auto dh = LoadDhGroup(group);
+  if (!dh) return 1;
+  const auto number = LoadDwLeValue(value, dh->modulus.size());
+  if (!number) return 1;
+  Number one(dh->modulus.size(), 0), limit = dh->modulus;
+  one[0] = 1;
+  SubtractNumber(limit, one);
+  return CompareNumbers(*number, one) > 0 && CompareNumbers(*number, limit) < 0 ? 0 : 1;
+}
+
+/**
+ * Whether a Diffie-Hellman value is the group's generator (2015 kernel 80150BC8).
+ *
+ * @return 1 when it is, 0 otherwise or for an unsupported group.
+ */
+u32 XeCryptBnDwLeDhEqualBase_entry(u32 value, u32 group) {
+  const auto dh = LoadDhGroup(group);
+  if (!dh) return 0;
+  const auto number = LoadDwLeValue(value, dh->modulus.size());
+  return number && CompareNumbers(*number, dh->generator) == 0 ? 1 : 0;
+}
+
 u32 XeCryptBnDwLeDhModExp_entry(u32 base, u32 exponent, u32 output, u32 group) {
   auto& memory = kernel::GetCurrent().GetGuestMemory();
-  u32 digits = 12;
-  Number modulus(std::begin(kOakleyGroup1), std::end(kOakleyGroup1));
-  Number generator(12, 0);
-  generator[0] = 2;
-  if (group) {
-    const auto size = memory.Load<be_u32>(group);
-    if (!size) return 0;
-    digits = *size;
-    if (digits != 12 && digits != 16) return 0;
-    auto fields = memory.GetReadOnlySpan(group + 8, digits * 16);
-    if (!fields) return 0;
-    modulus.assign(digits, 0);
-    generator.assign(digits, 0);
-    for (u32 i = 0; i < digits * 2; ++i) {
-      u64 word = 0;
-      for (u32 b = 0; b < 8; ++b) word = word << 8 | std::to_integer<u8>((*fields)[i * 8 + b]);
-      (i < digits ? modulus[i] : generator[i - digits]) = word;
-    }
-  }
+  const auto dh = LoadDhGroup(group);
+  if (!dh) return 0;
+  const Number& modulus = dh->modulus;
+  const Number& generator = dh->generator;
+  const u32 digits = static_cast<u32>(modulus.size());
   if (!(modulus[0] & 1)) return 0;
   const u32 bytes = digits * 8;
   auto exponent_bytes = memory.GetReadOnlySpan(exponent, bytes);
@@ -1710,8 +1761,6 @@ u32 XeKeysConsoleSignatureVerification_entry(MappedVoid hash, MappedVoid signatu
   return VerifyPkcs1(hash.As<const u8*>(), sig + kCertificateSize, &console_key.header) ? 1 : 0;
 }
 
-REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhEqualBase);
-REX_EXPORT_STUB(__imp__XeCryptBnDwLeDhInvalBase);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExp);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeModExpRoot);
 REX_EXPORT_STUB(__imp__XeCryptBnQwNeRsaKeyGen);
@@ -2026,6 +2075,8 @@ REX_EXPORT(__imp__XeCryptBnQwBeSigVerify, rex::kernel::xboxkrnl::XeCryptBnQwBeSi
 REX_EXPORT(__imp__XeCryptBnQwBeSigFormat, rex::kernel::xboxkrnl::XeCryptBnQwBeSigFormat_entry)
 REX_EXPORT(__imp__XeCryptBnDwLePkcs1Verify, rex::kernel::xboxkrnl::XeCryptBnDwLePkcs1Verify_entry)
 REX_EXPORT(__imp__XeCryptBnDwLeDhModExp, rex::kernel::xboxkrnl::XeCryptBnDwLeDhModExp_entry)
+REX_EXPORT(__imp__XeCryptBnDwLeDhInvalBase, rex::kernel::xboxkrnl::XeCryptBnDwLeDhInvalBase_entry)
+REX_EXPORT(__imp__XeCryptBnDwLeDhEqualBase, rex::kernel::xboxkrnl::XeCryptBnDwLeDhEqualBase_entry)
 REX_EXPORT(__imp__XeCryptRandom, rex::kernel::xboxkrnl::XeCryptRandom_entry)
 REX_EXPORT(__imp__XeCryptDesParity, rex::kernel::xboxkrnl::XeCryptDesParity_entry)
 REX_EXPORT(__imp__XeCryptBnDw_Zero, rex::kernel::xboxkrnl::XeCryptBnDw_Zero_entry)
