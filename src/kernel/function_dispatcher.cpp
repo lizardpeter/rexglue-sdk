@@ -168,15 +168,15 @@ bool FunctionDispatcher::InitializeFunctionTable(u32 code_base, u32 code_size, u
                 entrypoint_code_base_);
   }
 
-  u32 new_table_end = image_base + image_size + (code_size + kThunkReserveSize) * 2;
+  // The dispatch tables are host memory; only the guest images and code ranges may not overlap.
+  const u64 new_image_end = static_cast<u64>(image_base) + image_size;
   u32 new_code_end = code_base + code_size + kThunkReserveSize;
   for (const auto& existing : module_tables_) {
-    u32 existing_table_end =
-        existing.image_base + existing.image_size + (existing.code_size + kThunkReserveSize) * 2;
+    const u64 existing_image_end = static_cast<u64>(existing.image_base) + existing.image_size;
     u32 existing_code_end = existing.code_base + existing.code_size + kThunkReserveSize;
-    if (image_base < existing_table_end && new_table_end > existing.image_base) {
+    if (image_base < existing_image_end && new_image_end > existing.image_base) {
       REXCPU_FAIL(false, "Module image range [{:08X}, {:08X}) overlaps existing [{:08X}, {:08X})",
-                  image_base, new_table_end, existing.image_base, existing_table_end);
+                  image_base, new_image_end, existing.image_base, existing_image_end);
     }
     if (code_base < existing_code_end && new_code_end > existing.code_base) {
       REXCPU_FAIL(false, "Module code range [{:08X}, {:08X}) overlaps existing [{:08X}, {:08X})",
@@ -245,6 +245,10 @@ bool FunctionDispatcher::SetFunction(u32 guest_address, ::PPCFunc* func) {
     registered_addresses_.push_back(guest_address);
   }
   return true;
+}
+
+::PPCFunc** FunctionDispatcher::GetFunctionTable(u32 code_base) {
+  return memory_->GetFunctionTable(code_base);
 }
 
 ::PPCFunc* FunctionDispatcher::GetFunction(u32 guest_address) {

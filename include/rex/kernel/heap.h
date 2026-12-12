@@ -782,15 +782,22 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   void PlotProfile();
 
   /**
-   * Initializes the per module function dispatch table at IMAGE_BASE + IMAGE_SIZE, indexed by
-   * (guest_addr - code_base) * 2. The function table calls are internally locked and may be made
-   * from any thread.
+   * Initializes the per module function dispatch table, one host function pointer per guest
+   * instruction of the code and its thunk reserve, indexed by (guest_addr - code_base) / 4. The
+   * table is host memory: it takes no guest address space, so a module may sit anywhere in the
+   * XEX heaps, also right below their end. The function table calls are internally locked and
+   * may be made from any thread.
    *
    * @param code_base The first guest address of the code.
    */
   bool InitializeFunctionTable(u32 code_base, u32 code_size, u32 image_base, u32 image_size);
   /**
-   * Removes the function table of a module and releases its pages.
+   * @return The function table of the module whose code starts at code_base, or null when none
+   *         is registered. It stays valid until DestroyFunctionTable.
+   */
+  PPCFunc** GetFunctionTable(u32 code_base);
+  /**
+   * Removes the function table of a module and releases it.
    *
    * @param code_base The first guest address of the code, as given to InitializeFunctionTable.
    * @return False when no table is registered for code_base.
@@ -842,7 +849,7 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   u8* physical_membase_ = nullptr;
 
   struct FunctionTableEntry {
-    u32 table_base;
+    std::unique_ptr<PPCFunc*[]> slots;
     u32 code_base;
     u32 code_size;
     u32 thunk_reserve;

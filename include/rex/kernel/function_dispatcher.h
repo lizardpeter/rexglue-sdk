@@ -108,6 +108,13 @@ class REX_KERNEL_API FunctionDispatcher : public IFunctionRegistrar {
    * @return False when the address is outside every registered module.
    */
   bool SetFunction(u32 guest_address, ::PPCFunc* func) override;
+  /**
+   * The host dispatch table that a module's REX_LOOKUP_FUNC reads: one slot per guest
+   * instruction from code_base, through the thunk reserve.
+   *
+   * @return Null when no module with that code base is registered.
+   */
+  ::PPCFunc** GetFunctionTable(u32 code_base);
   /** Returns the function at a guest address, null when none is set. */
   ::PPCFunc* GetFunction(u32 guest_address);
   /**

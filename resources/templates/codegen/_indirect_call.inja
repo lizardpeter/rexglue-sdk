@@ -1,5 +1,6 @@
-// REX_LOOKUP_FUNC indexes into the per-module dispatch table at
-// IMAGE_BASE + IMAGE_SIZE. REX_CALL_INDIRECT_FUNC bounds-checks the target
+// REX_LOOKUP_FUNC indexes into the per-module host dispatch table, one slot per
+// guest instruction from REX_CODE_BASE, which the runtime stores in
+// REX_FUNCTION_TABLE when it installs the module. REX_CALL_INDIRECT_FUNC bounds-checks the target
 // against the caller's [REX_CODE_BASE, REX_CODE_BASE + REX_CODE_SIZE +
 // REX_THUNK_RESERVE_SIZE) range. Out-of-bounds targets and in-bounds
 // unregistered slots fall back to rex::ppc::ResolveFunction,
@@ -13,9 +14,7 @@
 #endif
 
 #define REX_LOOKUP_FUNC(x, y) \
-  (*reinterpret_cast<PPCFunc**>(                                                   \
-      x + REX_IMAGE_BASE + REX_IMAGE_SIZE +                                        \
-      (static_cast<u64>(static_cast<u32>(y) - REX_CODE_BASE) * 2)))
+  ((void)(x), REX_FUNCTION_TABLE[(static_cast<u32>(y) - static_cast<u32>(REX_CODE_BASE)) >> 2])
 
 #define REX_RESOLVE_INDIRECT_FUNC(x)                                                       \
   REX_PROFILE_INDIRECT_DISPATCH();                                                         \

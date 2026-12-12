@@ -7,6 +7,8 @@
 void RegisterRecompiledModules(rex::kernel::IModuleRegistry&);
 {% endif %}
 
+PPCFunc** REX_FUNCTION_TABLE = nullptr;
+
 const rex::ppc::PPCImage kPPCImageConfig = {
     .code_base = REX_CODE_BASE,
     .code_size = REX_CODE_SIZE,
@@ -29,6 +31,7 @@ const rex::ppc::PPCImage kPPCImageConfig = {
     },
     .recompiled_code = [] { return REX_RECOMPILED_CODE(); },
     .call_usage = kPPCCallUsage,
+    .function_table = &REX_FUNCTION_TABLE,
 };
 
 const PPCFuncMapping kPPCFuncMappings[] = {

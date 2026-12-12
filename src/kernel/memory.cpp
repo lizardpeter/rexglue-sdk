@@ -778,96 +778,67 @@ void GuestAddressSpace::PlotProfile() {
 #endif
 }
 
-bool GuestAddressSpace::InitializeFunctionTable(u32 code_base, u32 code_size, u32 image_base,
-                                                u32 image_size) {
+bool GuestAddressSpace::InitializeFunctionTable(u32 code_base, u32 code_size,
+                                                [[maybe_unused]] u32 image_base,
+                                                [[maybe_unused]] u32 image_size) {
   constexpr u32 kThunkReserveSize = kernel::FunctionDispatcher::kThunkReserveSize;
-  u32 table_base = image_base + image_size;
-  u32 table_size = (code_size + kThunkReserveSize) * 2;
-
-  REXSYS_DEBUG(
-      "Initializing function table at {:08X}, size {:08X} for code {:08X}-{:08X} "
-      "(+{:08X} thunk reserve)",
-      table_base, table_size, code_base, code_base + code_size, kThunkReserveSize);
-
-  // XEX images may live in either virtual XEX heap. The Metro dashboard
-  // is in the 4 KiB page heap (0x90000000), not the 64 KiB heap.
-  auto* table_heap = LookupHeap(table_base);
-  const u64 table_end = static_cast<u64>(table_base) + table_size;
-  if (!table_heap || table_base < 0x80000000 || table_base >= 0xA0000000 ||
-      table_size == 0 || table_end > 0xA0000000 ||
-      LookupHeap(static_cast<u32>(table_end - 1)) != table_heap) {
-    REXSYS_FAIL(false, "Function table outside a single XEX heap at {:08X}", table_base);
+  const u64 slot_count = (static_cast<u64>(code_size) + kThunkReserveSize) / 4;
+  if (slot_count == 0) {
+    REXSYS_FAIL(false, "Empty function table for code {:08X}", code_base);
   }
-  if (!table_heap->AllocFixed(
-          table_base, table_size, table_heap->GetPageSize(),
-          kernel::kMemoryAllocationReserve | kernel::kMemoryAllocationCommit,
-          kernel::kMemoryProtectRead | kernel::kMemoryProtectWrite)) {
-    REXSYS_FAIL(false, "Failed to allocate function table at {:08X}", table_base);
-  }
-
-  Zero(table_base, table_size);
+  REXSYS_DEBUG("Initializing function table of {} slots for code {:08X}-{:08X} (+{:08X} thunk "
+               "reserve)",
+               slot_count, code_base, code_base + code_size, kThunkReserveSize);
 
   std::lock_guard lock(function_tables_mutex_);
+  for (const auto& entry : function_tables_) {
+    if (entry.code_base == code_base) {
+      REXSYS_FAIL(false, "Function table already registered for code {:08X}", code_base);
+    }
+  }
   function_tables_.push_back({
-      .table_base = table_base,
+      .slots = std::make_unique<PPCFunc*[]>(static_cast<size_t>(slot_count)),
       .code_base = code_base,
       .code_size = code_size,
       .thunk_reserve = kThunkReserveSize,
   });
-
   return true;
 }
 
-bool GuestAddressSpace::DestroyFunctionTable(u32 code_base) {
-  u32 table_base = 0;
-  u32 table_size = 0;
-  u32 logged_code_base = 0;
-  u32 logged_code_size = 0;
-  {
-    std::lock_guard lock(function_tables_mutex_);
-    auto it = std::find_if(
-        function_tables_.begin(), function_tables_.end(),
-        [code_base](const FunctionTableEntry& entry) { return entry.code_base == code_base; });
-    if (it == function_tables_.end()) {
-      return false;
+PPCFunc** GuestAddressSpace::GetFunctionTable(u32 code_base) {
+  std::lock_guard lock(function_tables_mutex_);
+  for (const auto& entry : function_tables_) {
+    if (entry.code_base == code_base) {
+      return entry.slots.get();
     }
-    table_base = it->table_base;
-    table_size = (it->code_size + it->thunk_reserve) * 2;
-    logged_code_base = it->code_base;
-    logged_code_size = it->code_size;
-    function_tables_.erase(it);
   }
+  return nullptr;
+}
 
-  REXSYS_DEBUG("Destroying function table at {:08X}, size {:08X} for code {:08X}-{:08X}",
-               table_base, table_size, logged_code_base, logged_code_base + logged_code_size);
-
-  auto* table_heap = LookupHeap(table_base);
-  if (!table_heap || table_base < 0x80000000 || table_base >= 0xA0000000) {
-    REXSYS_FAIL(false, "Function table release outside XEX heap at {:08X}", table_base);
+bool GuestAddressSpace::DestroyFunctionTable(u32 code_base) {
+  std::lock_guard lock(function_tables_mutex_);
+  auto it = std::find_if(
+      function_tables_.begin(), function_tables_.end(),
+      [code_base](const FunctionTableEntry& entry) { return entry.code_base == code_base; });
+  if (it == function_tables_.end()) {
+    return false;
   }
-  table_heap->Release(table_base);
+  REXSYS_DEBUG("Destroying function table for code {:08X}-{:08X}", it->code_base,
+               it->code_base + it->code_size);
+  function_tables_.erase(it);
   return true;
 }
 
 bool GuestAddressSpace::SetFunction(u32 guest_address, PPCFunc* host_function) {
-  u32 table_address = 0;
-  {
-    std::lock_guard lock(function_tables_mutex_);
-    for (const auto& entry : function_tables_) {
-      u32 range_end = entry.code_base + entry.code_size + entry.thunk_reserve;
-      if (guest_address >= entry.code_base && guest_address < range_end) {
-        u64 offset = (static_cast<u64>(guest_address) - entry.code_base) * 2;
-        table_address = entry.table_base + static_cast<u32>(offset);
-        break;
-      }
+  std::lock_guard lock(function_tables_mutex_);
+  for (const auto& entry : function_tables_) {
+    u32 range_end = entry.code_base + entry.code_size + entry.thunk_reserve;
+    if (guest_address >= entry.code_base && guest_address < range_end) {
+      entry.slots[(guest_address - entry.code_base) / 4] = host_function;
+      return true;
     }
   }
-  if (!table_address) {
-    return false;
-  }
-  auto* slot = TranslateVirtual<PPCFunc**>(table_address);
-  *slot = host_function;
-  return true;
+  return false;
 }
 
 rex::memory::PageAccess ToPageAccess(u32 protect) {

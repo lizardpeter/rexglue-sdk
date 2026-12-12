@@ -47,6 +47,10 @@
 
 
 extern const rex::ppc::PPCImage kPPCImageConfig;
+
+// The module's host dispatch table, set when its functions are registered.
+#define REX_FUNCTION_TABLE {{ project }}_function_table
+extern PPCFunc** REX_FUNCTION_TABLE;
 extern const PPCFuncMapping kPPCFuncMappings[];
 extern const rex::ppc::PPCCallUsage kPPCCallUsage[];
 

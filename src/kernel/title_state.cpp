@@ -338,6 +338,9 @@ Result<void> TitleState::InstallImage() {
     Shutdown();
     return Err(SetupError(X_STATUS_UNSUCCESSFUL, "the function table cannot be initialized"));
   }
+  if (image_info.function_table) {
+    *image_info.function_table = function_dispatcher_->GetFunctionTable(image_info.code_base);
+  }
 
   if (image_info.func_mappings) {
     int count = 0;

@@ -1620,6 +1620,10 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
                        image_info->image_size)) {
           REXSYS_ERROR("InitializeFunctionTable failed for module '{}'", recomp->pe_name);
         } else {
+          if (image_info->function_table) {
+            *image_info->function_table =
+                StateOf(runtime_).GetFunctionDispatcher()->GetFunctionTable(image_info->code_base);
+          }
           StateOf(runtime_).GetFunctionDispatcher()->RegisterModule(
               lib_key, image_info->code_base, register_func,
               image_info->recompiled_code ? image_info->recompiled_code() : std::span<const u8>());

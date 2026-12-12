@@ -22,6 +22,8 @@
 #include <rex/platform.h>
 
 struct PPCFuncMapping;
+struct PPCContext;
+using PPCFunc = void(PPCContext& ctx, u8* base);
 
 namespace rex::kernel {
 class IModuleRegistry;
@@ -84,6 +86,11 @@ struct PPCImage {
       nullptr; /**< Set by codegen to the generated recompiled code. */
   /** Set by codegen to the argument registers each function reads, ended by address 0. */
   const PPCCallUsage* call_usage = nullptr;
+  /**
+   * Set by codegen to the module's REX_FUNCTION_TABLE, which the runtime points at the host
+   * dispatch table once it is initialized.
+   */
+  PPCFunc*** function_table = nullptr;
 };
 
 /** An embedded metadata asset found by path. */

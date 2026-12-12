@@ -289,15 +289,18 @@ REX_TEST_CASE("metro_xex_isolation: dispatch tables cannot corrupt another XEX h
   REQUIRE(dispatcher.InitializeFunctionTable(code,0x406a88,image,size));
   CHECK(static_cast<u32>(slot[0])==0x25a);
   CHECK(static_cast<u32>(slot[1])==0x269);
+  // The table is host memory: a function set where the guest table used to reach the
+  // dashboard's import slots leaves those slots alone.
   constexpr u32 target=code+(0x820004d0-(image+size))/2;
   REQUIRE(dispatcher.SetFunction(target,&DummyFn));
-  auto* native=memory.TranslateVirtual<PPCFunc**>(0x820004d0);
-  CHECK(*native==&DummyFn);
+  auto* table=dispatcher.GetFunctionTable(code);
+  REQUIRE(table);
+  CHECK(table[(target-code)/4]==&DummyFn);
   CHECK(static_cast<u32>(slot[0])==0x25a);
   CHECK(static_cast<u32>(slot[1])==0x269);
   slot[0]=0x9293a22c;
   slot[1]=0x9293a23c;
-  CHECK(*native==&DummyFn);
+  CHECK(table[(target-code)/4]==&DummyFn);
   REQUIRE(memory.DestroyFunctionTable(code));
   heap->Release(dash);
 }
@@ -356,9 +359,9 @@ REX_TEST_CASE("metro_xex_isolation: original profile overlay ranges unload and r
       dispatcher.RegisterModule(mod.name,mod.code,mod.reg);
       REQUIRE(dispatcher.GetFunction(mod.entry)==mod.fn);
       REQUIRE(dispatcher.GetFunction(kSharedCode)==mod.fn);
-      auto* slot=memory.TranslateVirtual<PPCFunc**>(
-          kProfileOverlayBase+mod.image_size+(kSharedCode-mod.code)*2);
-      CHECK(*slot==mod.fn);
+      auto* table=dispatcher.GetFunctionTable(mod.code);
+      REQUIRE(table);
+      CHECK(table[(kSharedCode-mod.code)/4]==mod.fn);
       const auto thunk=dispatcher.AllocateThunk(mod.fn,mod.entry);
       REQUIRE(thunk!=0);
       CHECK(dispatcher.GetFunction(thunk)==mod.fn);
