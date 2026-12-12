@@ -637,7 +637,7 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
       const auto export_module = kernel::ModuleFromName(lib_name);
       const auto* exp = export_module ? kernel::FindByOrdinal(*export_module, ordinal) : nullptr;
       // Exact original profile module identity and callable XAM slots.
-      const bool metro_profile_module_import=lib_name=="xam" && ((binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==274432u && binary.GetEntryPoint()==0x901054E0u) || (binary.GetBaseAddress()==0x916D0000u && binary.GetImageSize()==94208u && binary.GetEntryPoint()==0x916D7230u) || (binary.GetBaseAddress()==0x917D0000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x917DFBA8u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==319488u && binary.GetEntryPoint()==0x9011C6C0u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x901094A8u));
+      const bool metro_profile_module_import=lib_name=="xam" && ((binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==274432u && binary.GetEntryPoint()==0x901054E0u) || (binary.GetBaseAddress()==0x916D0000u && binary.GetImageSize()==94208u && binary.GetEntryPoint()==0x916D7230u) || (binary.GetBaseAddress()==0x917D0000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x917DFBA8u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==319488u && binary.GetEntryPoint()==0x9011C6C0u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x901094A8u) || (binary.GetBaseAddress()==0x91240000u && binary.GetImageSize()==323584u && binary.GetEntryPoint()==0x91246D88u));
       // Explicit original dashboard-to-XAM forwarding. Both ordinal and
       // thunk address are checked against the independently joined inventory.
       const bool metro_retail_function_import =
@@ -2138,6 +2138,115 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
               case 0x9010C878u: return ordinal==0x07DBu;
               case 0x9010C908u: return ordinal==0x082Au;
               case 0x9010CAA8u: return ordinal==0x0AEBu;
+              default: return false;
+            }
+          }
+          // Xam.Community.xex from the 17559 system extended partition.
+          if (binary.GetBaseAddress()==0x91240000u && binary.GetImageSize()==323584u && binary.GetEntryPoint()==0x91246D88u) {
+            switch (sym.address) {
+              case 0x9128548Cu: return ordinal==0x0001u;
+              case 0x912854ACu: return ordinal==0x0002u;
+              case 0x912854BCu: return ordinal==0x0003u;
+              case 0x912854CCu: return ordinal==0x0004u;
+              case 0x912854DCu: return ordinal==0x0006u;
+              case 0x912854ECu: return ordinal==0x000Bu;
+              case 0x912854FCu: return ordinal==0x0010u;
+              case 0x9128550Cu: return ordinal==0x0015u;
+              case 0x9128551Cu: return ordinal==0x0019u;
+              case 0x9128552Cu: return ordinal==0x001Bu;
+              case 0x9128553Cu: return ordinal==0x0033u;
+              case 0x9128554Cu: return ordinal==0x0034u;
+              case 0x9128555Cu: return ordinal==0x0035u;
+              case 0x9128556Cu: return ordinal==0x0037u;
+              case 0x9128557Cu: return ordinal==0x0038u;
+              case 0x9128558Cu: return ordinal==0x0039u;
+              case 0x9128559Cu: return ordinal==0x003Cu;
+              case 0x912855ACu: return ordinal==0x003Fu;
+              case 0x912855BCu: return ordinal==0x0040u;
+              case 0x912855CCu: return ordinal==0x0041u;
+              case 0x912855DCu: return ordinal==0x0042u;
+              case 0x912855ECu: return ordinal==0x0049u;
+              case 0x912855FCu: return ordinal==0x0051u;
+              case 0x9128537Cu: return ordinal==0x0136u;
+              case 0x9128500Cu: return ordinal==0x01AFu;
+              case 0x91284FDCu: return ordinal==0x01B1u;
+              case 0x91284FFCu: return ordinal==0x01B2u;
+              case 0x91284FECu: return ordinal==0x01B4u;
+              case 0x9128534Cu: return ordinal==0x01CFu;
+              case 0x91284F8Cu: return ordinal==0x01EAu;
+              case 0x9128503Cu: return ordinal==0x01EBu;
+              case 0x91284F9Cu: return ordinal==0x01ECu;
+              case 0x91284FACu: return ordinal==0x01EDu;
+              case 0x9128501Cu: return ordinal==0x01F4u;
+              case 0x912852ECu: return ordinal==0x01F5u;
+              case 0x9128502Cu: return ordinal==0x01F7u;
+              case 0x912852DCu: return ordinal==0x01F8u;
+              case 0x912852CCu: return ordinal==0x01FBu;
+              case 0x9128519Cu: return ordinal==0x0208u;
+              case 0x9128513Cu: return ordinal==0x020Au;
+              case 0x912851CCu: return ordinal==0x020Bu;
+              case 0x912850BCu: return ordinal==0x020Cu;
+              case 0x9128510Cu: return ordinal==0x020Du;
+              case 0x912850ECu: return ordinal==0x0210u;
+              case 0x912850CCu: return ordinal==0x0211u;
+              case 0x9128509Cu: return ordinal==0x0212u;
+              case 0x9128536Cu: return ordinal==0x0213u;
+              case 0x912851BCu: return ordinal==0x0214u;
+              case 0x912851ACu: return ordinal==0x0215u;
+              case 0x912850FCu: return ordinal==0x0216u;
+              case 0x9128525Cu: return ordinal==0x0219u;
+              case 0x9128526Cu: return ordinal==0x021Au;
+              case 0x912850DCu: return ordinal==0x021Bu;
+              case 0x9128517Cu: return ordinal==0x021Cu;
+              case 0x912853FCu: return ordinal==0x021Fu;
+              case 0x912852BCu: return ordinal==0x0220u;
+              case 0x9128516Cu: return ordinal==0x0221u;
+              case 0x9128527Cu: return ordinal==0x0223u;
+              case 0x912851DCu: return ordinal==0x0224u;
+              case 0x9128538Cu: return ordinal==0x0227u;
+              case 0x9128511Cu: return ordinal==0x022Cu;
+              case 0x912853BCu: return ordinal==0x022Fu;
+              case 0x912853ACu: return ordinal==0x0247u;
+              case 0x91284FCCu: return ordinal==0x024Bu;
+              case 0x91284FBCu: return ordinal==0x024Cu;
+              case 0x9128530Cu: return ordinal==0x0250u;
+              case 0x912852ACu: return ordinal==0x0255u;
+              case 0x9128518Cu: return ordinal==0x0256u;
+              case 0x912853CCu: return ordinal==0x0280u;
+              case 0x9128549Cu: return ordinal==0x0282u;
+              case 0x9128535Cu: return ordinal==0x028Au;
+              case 0x912853ECu: return ordinal==0x028Bu;
+              case 0x9128539Cu: return ordinal==0x028Eu;
+              case 0x912853DCu: return ordinal==0x0290u;
+              case 0x9128512Cu: return ordinal==0x03C3u;
+              case 0x9128545Cu: return ordinal==0x03EEu;
+              case 0x9128546Cu: return ordinal==0x03EFu;
+              case 0x9128541Cu: return ordinal==0x0414u;
+              case 0x9128543Cu: return ordinal==0x0415u;
+              case 0x9128542Cu: return ordinal==0x0416u;
+              case 0x9128547Cu: return ordinal==0x0419u;
+              case 0x9128544Cu: return ordinal==0x041Au;
+              case 0x9128506Cu: return ordinal==0x041Bu;
+              case 0x9128505Cu: return ordinal==0x042Bu;
+              case 0x9128504Cu: return ordinal==0x043Au;
+              case 0x912850ACu: return ordinal==0x0492u;
+              case 0x9128532Cu: return ordinal==0x049Fu;
+              case 0x9128540Cu: return ordinal==0x04CAu;
+              case 0x9128515Cu: return ordinal==0x04F0u;
+              case 0x9128528Cu: return ordinal==0x04F7u;
+              case 0x9128529Cu: return ordinal==0x04F8u;
+              case 0x912851ECu: return ordinal==0x061Du;
+              case 0x912851FCu: return ordinal==0x061Eu;
+              case 0x9128520Cu: return ordinal==0x061Fu;
+              case 0x9128521Cu: return ordinal==0x070Bu;
+              case 0x9128531Cu: return ordinal==0x070Cu;
+              case 0x9128522Cu: return ordinal==0x070Fu;
+              case 0x9128523Cu: return ordinal==0x0710u;
+              case 0x9128524Cu: return ordinal==0x0711u;
+              case 0x9128508Cu: return ordinal==0x0AFDu;
+              case 0x912852FCu: return ordinal==0x0B22u;
+              case 0x9128533Cu: return ordinal==0x0B38u;
+              case 0x9128514Cu: return ordinal==0x0B48u;
               default: return false;
             }
           }
