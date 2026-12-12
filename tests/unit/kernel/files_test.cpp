@@ -2927,6 +2927,15 @@ REX_TEST_CASE("metro_io_runtime: the kernel reports the 17559 version and its ba
   });
 }
 
+// A guest ANSI_STRING naming path (XexLoadImageHeaders takes a counted string).
+u32 AnsiName(Caller& c, const char* path) {
+  const u32 text = c.AllocString(path), name = c.Alloc(8);
+  const u32 length = static_cast<u32>(std::strlen(path));
+  c.Store32(name, length << 16 | (length + 1));
+  c.Store32(name + 4, text);
+  return name;
+}
+
 REX_TEST_CASE("metro_io_runtime: XexLoadImageHeaders reads and checks XEX2 headers",
               "[kernel][xex][metro_io_runtime]") {
   // A header with a bad signature, a short file and a file that is not XEX2.
@@ -2944,17 +2953,17 @@ REX_TEST_CASE("metro_io_runtime: XexLoadImageHeaders reads and checks XEX2 heade
   });
   fixture.RunOnGuestThread([](Caller& c) {
     const u32 buffer = c.Alloc(0x2000);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x7FF}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\unsigned.xex"), buffer, 0x7FF}) ==
           0xC0000023u);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x800}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\unsigned.xex"), buffer, 0x800}) ==
           0xC0000023u);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x2000}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\unsigned.xex"), buffer, 0x2000}) ==
           0xC0000221u);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\short.xex"), buffer, 0x2000}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\short.xex"), buffer, 0x2000}) ==
           0xC000007Bu);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\other.xex"), buffer, 0x2000}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\other.xex"), buffer, 0x2000}) ==
           0xC000007Bu);
-    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\absent.xex"), buffer, 0x2000}) ==
+    CHECK(c.Kernel("XexLoadImageHeaders", {AnsiName(c, "game:\\absent.xex"), buffer, 0x2000}) ==
           0xC0000034u);
   });
 }
@@ -2973,7 +2982,7 @@ REX_TEST_CASE("metro_io_runtime: an original XEX's headers verify",
   fixture.RunOnGuestThread([](Caller& c) {
     const u32 buffer = c.Alloc(0x10000);
     REQUIRE(c.Kernel("XexLoadImageHeaders",
-                     {c.AllocString("game:\\original.xex"), buffer, 0x10000}) == 0);
+                     {AnsiName(c, "game:\\original.xex"), buffer, 0x10000}) == 0);
     const u32 security = c.Load32(buffer + 0x10);
     CHECK(security > buffer);
     CHECK(security < buffer + c.Load32(buffer + 8));

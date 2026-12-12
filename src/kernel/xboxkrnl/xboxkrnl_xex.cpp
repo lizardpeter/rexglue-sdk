@@ -25,6 +25,9 @@
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
 #include <rex/kernel/types/xex.h>
+#include <rex/kernel/types/io.h>
+#include <rex/kernel/guest_memory.h>
+#include <string>
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/file.h>
 #include <cstring>
@@ -235,18 +238,25 @@ void ExRegisterTitleTerminateNotification_entry(GuestPtrT<X_EX_TITLE_TERMINATE_R
 u32 VerifyXexHeaders(u8* headers, u32 headers_size, u32 headers_address);
 
 /**
- * Retail 8007C130: reads the XEX2 headers of the image at path into the buffer and checks them
- * (XexpVerifyXexHeaders); the security info offset at +0x10 becomes its address in the buffer.
- * STATUS_BUFFER_TOO_SMALL when the buffer holds less than 0x800 bytes or the headers.
+ * Retail 8007C130: reads the XEX2 headers of the image named by the counted string (ANSI_STRING)
+ * into the buffer and checks them (XexpVerifyXexHeaders); the security info offset at +0x10
+ * becomes its address in the buffer. STATUS_BUFFER_TOO_SMALL when the buffer holds less than
+ * 0x800 bytes or the headers.
  */
-u32 XexLoadImageHeaders_entry(MappedString path, MappedVoid headers, u32 size) {
+u32 XexLoadImageHeaders_entry(u32 name_address, MappedVoid headers, u32 size) {
   constexpr u32 kBufferTooSmall = 0xC0000023, kInvalidImage = 0xC000007B, kPage = 0x800;
   if (size < kPage) return kBufferTooSmall;
-  if (!path || !headers) return X_STATUS_INVALID_PARAMETER;
+  if (!name_address || !headers) return X_STATUS_INVALID_PARAMETER;
+  auto& guest = kernel::GetCurrent().GetGuestMemory();
+  const auto name = guest.Load<X_ANSI_STRING>(name_address);
+  if (!name || !name->pointer || !name->length) return X_STATUS_OBJECT_NAME_INVALID;
+  const auto characters = guest.GetReadOnlySpan(name->pointer, name->length);
+  if (!characters) return X_STATUS_ACCESS_VIOLATION;
+  const std::string path(reinterpret_cast<const char*>(characters->data()), characters->size());
   auto* fs = kernel::GetCurrentState().GetFileSystem();
   filesystem::OpenOptions options;
   options.access = filesystem::Access::kReadAccess;
-  auto opened = fs->Open(path.GetValue(), options);
+  auto opened = fs->Open(path, options);
   if (!opened) return ToXStatus(opened.error());
   u8* buffer = headers.As<u8*>();
   auto read = opened->file->Read(std::span<u8>(buffer, kPage), 0);
