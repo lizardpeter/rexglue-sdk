@@ -12,6 +12,7 @@
 #pragma once
 
 #include <rex/platform.h>
+#include <rex/types.h>
 
 namespace rex::kernel {
 
@@ -44,5 +45,13 @@ REX_KERNEL_API FunctionDispatcher& GetFunctionDispatcher(TitleRuntime& runtime);
  * @param runtime A runtime after Load.
  */
 REX_KERNEL_API void StartDPCQueue(TitleRuntime& runtime);
+
+/**
+ * Makes a module the title executable, as the title launch does. It exists for
+ * cross_module_tests, which links the rexkernel library and cannot reach TitleState.
+ *
+ * @param module A module handle, or 0 to clear it.
+ */
+REX_KERNEL_API void SetExecutableModule(TitleRuntime& runtime, u32 module);
 
 }  // namespace rex::kernel

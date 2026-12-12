@@ -245,7 +245,7 @@ Result<X_HANDLE> ModuleRegistry::FindImportLibrary(const ModuleObject& importer,
                                                    std::string_view importer_path,
                                                    const XEXModule::ImportLibrary& library,
                                                    bool call_entry) {
-  for (X_HANDLE handle : GetUserModules()) {
+  for (X_HANDLE handle : ImportableModules()) {
     auto module = table_.Get<ModuleObject>(handle);
     if (module &&
         rex::string::utf8_equal_case(rex::string::utf8_find_base_name_from_guest_path(module->path),
@@ -1399,8 +1399,19 @@ X_STATUS ModuleRegistry::ResolveImports(ModuleObject& module, std::string_view p
   return X_STATUS_SUCCESS;
 }
 
+std::vector<X_HANDLE> ModuleRegistry::ImportableModules() {
+  // The title executable exports too (the 17559 dashboard's modules import dash.xex), but it
+  // is not one of the dynamically loaded user modules.
+  std::vector<X_HANDLE> modules = GetUserModules();
+  if (auto executable = GetExecutable();
+      executable && std::ranges::find(modules, *executable) == modules.end()) {
+    modules.push_back(*executable);
+  }
+  return modules;
+}
+
 PPCFunc* ModuleRegistry::ResolveExport(std::string_view library, u16 ordinal) {
-  for (X_HANDLE handle : GetUserModules()) {
+  for (X_HANDLE handle : ImportableModules()) {
     auto module = table_.Get<ModuleObject>(handle);
     if (module && rex::string::utf8_equal_case(
                       rex::string::utf8_find_base_name_from_guest_path(module->path), library)) {

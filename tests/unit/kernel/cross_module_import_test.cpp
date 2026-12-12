@@ -382,3 +382,36 @@ REX_TEST_CASE("a kernel import record patches the thunk address into its slot",
     UnloadBoth(runtime, *importer);
   });
 }
+
+namespace {
+constexpr const char* kSubImporterPath = "game:\\sub\\importer.xex";
+void PopulateExecutableExporter(const std::filesystem::path& root) {
+  WriteExporter(root);
+  std::filesystem::create_directories(root / "sub");
+  WriteImporter(root / "sub", "importer.xex", kFunctionOrdinal);
+}
+}  // namespace
+
+REX_TEST_CASE("an import library can be the title executable", "[kernel][module][import]") {
+  // The 17559 dashboard's partition modules import dash.xex, the running title, which is not a
+  // dynamically loaded module and not a file next to the importer.
+  KernelFixture fixture(PopulateExecutableExporter);
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& runtime = c.GetRuntime();
+    auto& modules = runtime.GetModuleRegistry();
+    modules.RegisterRecompiledModule("importer", kSubImporterPath, REX_TEST_CROSS_IMPORTER_NAME);
+    const auto executable = rex::kernel::ModuleObject::CreateUserModule(runtime);
+    REQUIRE(executable);
+    auto module = runtime.GetObjectTable().Get<rex::kernel::ModuleObject>(executable);
+    REQUIRE(module->LoadFromFile(runtime, kExporterPath) == rex::kernel::X_STATUS_SUCCESS);
+    rex::kernel::SetExecutableModule(runtime, executable);
+    CHECK_FALSE(modules.GetModule(kExporterPath, true));
+
+    auto importer = modules.LoadUserModule(kSubImporterPath);
+    REQUIRE(importer);
+    CHECK(c.Load32(kFunctionSlot) == kExporterFunction);
+    CHECK(c.Load32(c.Load32(kVariableSlot)) == kDataValue);
+    modules.UnloadUserModule(*importer);
+    rex::kernel::SetExecutableModule(runtime, 0);
+  });
+}

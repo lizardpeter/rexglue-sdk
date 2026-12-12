@@ -80,6 +80,8 @@ class ModuleRegistry final : public IModuleRegistry {
    * @param handle Any handle of the module, or 0 to clear it.
    */
   void SetExecutable(X_HANDLE handle);
+  /** The modules an import library can name: the loaded user modules and the title executable. */
+  std::vector<X_HANDLE> ImportableModules();
 
   /**
    * Marks a path as being loaded.
