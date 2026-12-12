@@ -25,6 +25,10 @@
 #include "kernel/title_state.h"
 #include "kernel/kernel.h"
 #include <rex/kernel/types/xex.h>
+#include <rex/filesystem/file_system.h>
+#include <rex/filesystem/file.h>
+#include <cstring>
+#include <span>
 #include <rex/kernel/object/object_table.h>
 
 namespace rex::kernel::xboxkrnl {
@@ -228,9 +232,37 @@ void ExRegisterTitleTerminateNotification_entry(GuestPtrT<X_EX_TITLE_TERMINATE_R
   }
 }
 
-u32 XexLoadImageHeaders_entry(MappedString path, [[maybe_unused]] MappedVoid headers) {
-  REX_KERNEL_STUB("XexLoadImageHeaders({})", path.GetValue());
-  return X_STATUS_NOT_IMPLEMENTED;
+u32 VerifyXexHeaders(u8* headers, u32 headers_size, u32 headers_address);
+
+/**
+ * Retail 8007C130: reads the XEX2 headers of the image at path into the buffer and checks them
+ * (XexpVerifyXexHeaders); the security info offset at +0x10 becomes its address in the buffer.
+ * STATUS_BUFFER_TOO_SMALL when the buffer holds less than 0x800 bytes or the headers.
+ */
+u32 XexLoadImageHeaders_entry(MappedString path, MappedVoid headers, u32 size) {
+  constexpr u32 kBufferTooSmall = 0xC0000023, kInvalidImage = 0xC000007B, kPage = 0x800;
+  if (size < kPage) return kBufferTooSmall;
+  if (!path || !headers) return X_STATUS_INVALID_PARAMETER;
+  auto* fs = kernel::GetCurrentState().GetFileSystem();
+  filesystem::OpenOptions options;
+  options.access = filesystem::Access::kReadAccess;
+  auto opened = fs->Open(path.GetValue(), options);
+  if (!opened) return ToXStatus(opened.error());
+  u8* buffer = headers.As<u8*>();
+  auto read = opened->file->Read(std::span<u8>(buffer, kPage), 0);
+  if (!read) return ToXStatus(read.error());
+  if (*read != kPage || std::memcmp(buffer, "XEX2", 4) != 0) return kInvalidImage;
+  const u32 headers_size = u32{buffer[8]} << 24 | u32{buffer[9]} << 16 | u32{buffer[10]} << 8 |
+                           buffer[11];
+  if (headers_size < kPage || headers_size > 0x10000 || (headers_size & (kPage - 1)))
+    return kInvalidImage;
+  if (headers_size > size) return kBufferTooSmall;
+  if (headers_size > kPage) {
+    read = opened->file->Read(std::span<u8>(buffer + kPage, headers_size - kPage), kPage);
+    if (!read) return ToXStatus(read.error());
+    if (*read != headers_size - kPage) return kInvalidImage;
+  }
+  return VerifyXexHeaders(buffer, headers_size, headers.GetGuestAddress());
 }
 
 u32 KeGetCurrentProcessType_entry();

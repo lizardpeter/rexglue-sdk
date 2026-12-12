@@ -2926,3 +2926,56 @@ REX_TEST_CASE("metro_io_runtime: the kernel reports the 17559 version and its ba
     CHECK(c.Load32(base + 4) == (1888u << 16));
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: XexLoadImageHeaders reads and checks XEX2 headers",
+              "[kernel][xex][metro_io_runtime]") {
+  // A header with a bad signature, a short file and a file that is not XEX2.
+  KernelFixture fixture([](const std::filesystem::path& root) {
+    std::vector<char> header(0x1000, 0);
+    std::memcpy(header.data(), "XEX2", 4);
+    header[8] = 0x00; header[9] = 0x00; header[10] = 0x10; header[11] = 0x00;  // 0x1000 bytes
+    header[0x10] = 0x00; header[0x11] = 0x00; header[0x12] = 0x02; header[0x13] = 0x00;
+    header[0x200] = 0x00; header[0x201] = 0x00; header[0x202] = 0x01; header[0x203] = 0x84;
+    header[0x308] = 0x00; header[0x309] = 0x00; header[0x30A] = 0x01; header[0x30B] = 0x74;
+    std::ofstream(root / "unsigned.xex", std::ios::binary).write(header.data(), header.size());
+    std::ofstream(root / "short.xex", std::ios::binary).write(header.data(), 0x100);
+    header[0] = 'M';
+    std::ofstream(root / "other.xex", std::ios::binary).write(header.data(), header.size());
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 buffer = c.Alloc(0x2000);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x7FF}) ==
+          0xC0000023u);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x800}) ==
+          0xC0000023u);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\unsigned.xex"), buffer, 0x2000}) ==
+          0xC0000221u);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\short.xex"), buffer, 0x2000}) ==
+          0xC000007Bu);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\other.xex"), buffer, 0x2000}) ==
+          0xC000007Bu);
+    CHECK(c.Kernel("XexLoadImageHeaders", {c.AllocString("game:\\absent.xex"), buffer, 0x2000}) ==
+          0xC0000034u);
+  });
+}
+
+// An original 17559 XEX, staged locally only (METRO_ORIGINAL_XEX names one, such as dash.xex from
+// the system update): its headers verify under the system key and the security info offset
+// becomes the buffer address of the security info.
+REX_TEST_CASE("metro_io_runtime: an original XEX's headers verify",
+              "[kernel][xex][metro_original_xex]") {
+  const char* original = std::getenv("METRO_ORIGINAL_XEX");
+  REQUIRE(original != nullptr);
+  const std::filesystem::path source(original);
+  KernelFixture fixture([source](const std::filesystem::path& root) {
+    std::filesystem::copy_file(source, root / "original.xex");
+  });
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 buffer = c.Alloc(0x10000);
+    REQUIRE(c.Kernel("XexLoadImageHeaders",
+                     {c.AllocString("game:\\original.xex"), buffer, 0x10000}) == 0);
+    const u32 security = c.Load32(buffer + 0x10);
+    CHECK(security > buffer);
+    CHECK(security < buffer + c.Load32(buffer + 8));
+  });
+}

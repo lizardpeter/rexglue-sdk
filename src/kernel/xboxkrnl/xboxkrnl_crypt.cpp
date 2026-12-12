@@ -874,29 +874,23 @@ u32 XeCryptBnQwBeSigCreate_entry(MappedVoid sig, MappedVoid hash, MappedVoid sal
  * @return 1 when the signature matches, 0 when the key is not 32 quadwords with an exponent of 3
  * or 65537, the public operation fails or the blocks differ.
  */
-u32 XeCryptBnQwBeSigVerify_entry(u32 sig_address, u32 hash_address, u32 salt_address,
-                                 u32 key_address) {
+// The check itself on host bytes: a 256-byte signature, 20-byte hash, 10-byte salt and a key
+// (header and 32-quadword modulus).
+bool BnQwBeSigVerify(const u8* sig, const u8* hash, const u8* salt, const u8* key) {
   // This Xbox signature format is not ordinary RSA or PKCS1. The public
   // signature is already in the Montgomery representation expected by
   // the original repeated-square/multiply verification procedure.
-  auto& memory=::rex::kernel::GetCurrent().GetGuestMemory();
-  if (!sig_address || !hash_address || !salt_address || !key_address) return 0;
-  const auto sig=memory.GetReadOnlySpan(sig_address,256);
-  const auto hash=memory.GetReadOnlySpan(hash_address,20);
-  const auto salt=memory.GetReadOnlySpan(salt_address,10);
-  const auto key=memory.GetReadOnlySpan(key_address,272);
-  if (!sig || !hash || !salt || !key) return 0;
   XECRYPT_RSA header{};
-  std::memcpy(&header,key->data(),sizeof(header));
+  std::memcpy(&header,key,sizeof(header));
   const u32 exponent=header.public_exponent;
-  if (header.size!=kSigDigits || (exponent!=3 && exponent!=0x10001)) return 0;
+  if (header.size!=kSigDigits || (exponent!=3 && exponent!=0x10001)) return false;
   std::array<be_u64,kSigDigits> key_words{},sig_words{},recovered{};
-  std::memcpy(key_words.data(),key->data()+sizeof(header),256);
-  std::memcpy(sig_words.data(),sig->data(),256);
+  std::memcpy(key_words.data(),key+sizeof(header),256);
+  std::memcpy(sig_words.data(),sig,256);
   const Number modulus=LoadNumber(key_words.data(),kSigDigits);
   const Number input=LoadNumber(sig_words.data(),kSigDigits);
   if (!(modulus[0]&1) || !(modulus.back()>>63) || CompareNumbers(input,modulus)>=0)
-    return 0;
+    return false;
   const Montgomery context(modulus);
   Number value=input;
   // For e=2^k+1: k squarings followed by multiplication by the
@@ -907,9 +901,25 @@ u32 XeCryptBnQwBeSigVerify_entry(u32 sig_address, u32 hash_address, u32 salt_add
   value=context.Multiply(value,input);
   StoreNumber(value,recovered.data());
   EXCRYPT_SIG expected;
-  ExCryptBnQwBeSigFormat(&expected,reinterpret_cast<const u8*>(hash->data()),
-                       reinterpret_cast<const u8*>(salt->data()));
-  return std::memcmp(recovered.data(),&expected,sizeof(expected))==0 ? 1 : 0;
+  ExCryptBnQwBeSigFormat(&expected,hash,salt);
+  return std::memcmp(recovered.data(),&expected,sizeof(expected))==0;
+}
+
+u32 XeCryptBnQwBeSigVerify_entry(u32 sig_address, u32 hash_address, u32 salt_address,
+                                 u32 key_address) {
+  auto& memory=::rex::kernel::GetCurrent().GetGuestMemory();
+  if (!sig_address || !hash_address || !salt_address || !key_address) return 0;
+  const auto sig=memory.GetReadOnlySpan(sig_address,256);
+  const auto hash=memory.GetReadOnlySpan(hash_address,20);
+  const auto salt=memory.GetReadOnlySpan(salt_address,10);
+  const auto key=memory.GetReadOnlySpan(key_address,272);
+  if (!sig || !hash || !salt || !key) return 0;
+  return BnQwBeSigVerify(reinterpret_cast<const u8*>(sig->data()),
+                         reinterpret_cast<const u8*>(hash->data()),
+                         reinterpret_cast<const u8*>(salt->data()),
+                         reinterpret_cast<const u8*>(key->data()))
+             ? 1
+             : 0;
 }
 
 namespace {
@@ -1859,6 +1869,68 @@ u32 XeKeysVerifyRSASignature_entry(u32 key_index, MappedVoid hash, MappedVoid si
              : 0;
 }
 
+/**
+ * Retail 80109D50: TRUE when the signature (256 bytes) is the XeCryptBnQwBeSig signature of the
+ * hash with the 10-byte salt (the kernel passes "XBOX360XEX" for XEX headers) under the system
+ * key at 8E03A1B0, the key of XeKeysVerifyRSASignature index 0. Retail falls back to 8E03A700,
+ * which is not established yet.
+ */
+u32 XeKeysVerifyPIRSSignature_entry(MappedVoid salt, MappedVoid hash, MappedVoid signature) {
+  if (!salt || !hash || !signature) return 0;
+  return BnQwBeSigVerify(signature.As<const u8*>(), hash.As<const u8*>(), salt.As<const u8*>(),
+                         MetroSystemPublicKey.data())
+             ? 1
+             : 0;
+}
+
+namespace {
+u32 LoadBe32(const u8* p) { return u32{p[0]} << 24 | u32{p[1]} << 16 | u32{p[2]} << 8 | p[3]; }
+}  // namespace
+
+/**
+ * Retail XexpVerifyXexHeaders (8007BF10) as XexLoadImageHeaders calls it: the headers are a whole
+ * XEX2 header (headers_size bytes at guest address headers_address). Checks the security info's
+ * signature (rotating-sum SHA of its image info, "XBOX360XEX" or "XBOXREVXEX" salt, the system
+ * key), the SHA of the headers around it and the image's page alignment, then replaces the security
+ * info offset at +0x10 with its guest address and, as on a console that is not a development kit,
+ * clears image flag 0x08000000.
+ */
+u32 VerifyXexHeaders(u8* headers, u32 headers_size, u32 headers_address) {
+  constexpr u32 kInvalidImage = 0xC000007B, kChecksumMismatch = 0xC0000221;
+  const u32 security = LoadBe32(headers + 0x10);
+  if (security > headers_size || headers_size - security < 4) return kInvalidImage;
+  u8* info = headers + security;
+  const u32 info_size = LoadBe32(info);
+  if (info_size < 0x184 || info_size > headers_size - security) return kInvalidImage;
+  std::array<u8, 0x174> signed_part{};
+  std::memcpy(signed_part.data(), info + 8, signed_part.size());
+  const u32 image_info_size = LoadBe32(signed_part.data() + 0x100);
+  if (image_info_size - 0x104 > 0x70) return kInvalidImage;
+  if (image_info_size < 0x174)
+    std::memset(signed_part.data() + image_info_size, 0, 0x174 - image_info_size);
+  u8 digest[0x14];
+  ExCryptRotSumSha(signed_part.data() + 0x100, image_info_size - 0x100, nullptr, 0, digest,
+                   sizeof(digest));
+  const bool revocation = (LoadBe32(signed_part.data() + 0x104) & 0x80000000u) != 0;
+  const u8* salt = reinterpret_cast<const u8*>(revocation ? "XBOXREVXEX" : "XBOX360XEX");
+  if (!BnQwBeSigVerify(signed_part.data(), digest, salt, MetroSystemPublicKey.data()))
+    return kChecksumMismatch;
+  ExCryptSha(info + 0x17C, headers_size - (security + 0x17C), headers, security + 8, nullptr, 0,
+             digest, sizeof(digest));
+  if (std::memcmp(digest, info + 0x164, sizeof(digest)) != 0) return kChecksumMismatch;
+  const u32 flags = LoadBe32(info + 0x10C);
+  const u32 page = (flags & 0x10000000u) ? 0x1000 : 0x10000;
+  const u32 image_size = LoadBe32(info + 4);
+  if (((image_size + page - 1) & ~(page - 1)) != image_size) return kInvalidImage;
+  const u32 address = headers_address + security;
+  const u32 cleared = flags & ~0x08000000u;
+  for (int i = 0; i < 4; ++i) {
+    headers[0x10 + i] = static_cast<u8>(address >> (24 - 8 * i));
+    info[0x10C + i] = static_cast<u8>(cleared >> (24 - 8 * i));
+  }
+  return X_STATUS_SUCCESS;
+}
+
 // The keys XAM reads: the PIRS key (0x39) and the master key (0x3C) the hypervisor holds, and the
 // hosted console's serial number (0x14), certificate (0x36) and XMACS public key (0x41).
 u32 XeKeysGetKey_entry(u32 id, u32 key_address, u32 length_address) {
@@ -2052,7 +2124,6 @@ REX_EXPORT_STUB(__imp__XeKeysDvdAuthExSave);
 REX_EXPORT_STUB(__imp__XeKeysDvdAuthExInstall);
 REX_EXPORT_STUB(__imp__XeKeysObfuscateEx);
 REX_EXPORT_STUB(__imp__XeKeysUnObfuscateEx);
-REX_EXPORT_STUB(__imp__XeKeysVerifyPIRSSignature);
 REX_EXPORT_STUB(__imp__XeCryptAesCtr);
 REX_EXPORT_STUB(__imp__XeCryptAesCbcMac);
 REX_EXPORT_STUB(__imp__XeCryptAesDmMac);
@@ -2164,6 +2235,7 @@ REX_EXPORT(__imp__XeKeysConsolePrivateKeySign,
 REX_EXPORT(__imp__XeKeysConsoleSignatureVerification,
            rex::kernel::xboxkrnl::XeKeysConsoleSignatureVerification_entry)
 REX_EXPORT(__imp__XeKeysVerifyRSASignature, rex::kernel::xboxkrnl::XeKeysVerifyRSASignature_entry)
+REX_EXPORT(__imp__XeKeysVerifyPIRSSignature, rex::kernel::xboxkrnl::XeKeysVerifyPIRSSignature_entry)
 
 REX_EXPORT_STUB(__imp__DevAuthGetStatistics);
 REX_EXPORT_STUB(__imp__DevAuthShouldAlwaysEnforce);
