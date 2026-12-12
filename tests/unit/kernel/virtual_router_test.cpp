@@ -337,3 +337,89 @@ TEST_CASE("router refuses TCP with a reset", "[kernel][net]") {
   CHECK(reset[14 + 20 + 13] == 0x14);
   CHECK(Get32(reset, 14 + 20 + 8) == 1001);
 }
+
+#if !REX_PLATFORM_WIN32
+TEST_CASE("router carries TCP to the upstream host", "[kernel][net]") {
+  // A stand-in HTTP service on the loopback interface.
+  auto listener = platform::Socket::Create(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE(listener.IsValid());
+  sockaddr_in bound{};
+  bound.sin_family = AF_INET;
+  bound.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  REQUIRE(listener.Bind(reinterpret_cast<sockaddr*>(&bound), sizeof(bound)) == 0);
+  i32 length = sizeof(bound);
+  REQUIRE(listener.GetLocalName(reinterpret_cast<sockaddr*>(&bound), &length) == 0);
+  REQUIRE(listener.Listen(1) == 0);
+  const u16 real_port = ntohs(bound.sin_port);
+  std::vector<u8> request_seen;
+  std::thread server([&] {
+    sockaddr_in peer{};
+    socklen_t peer_length = sizeof(peer);
+    const auto accepted = ::accept(static_cast<int>(listener.GetHandle()),
+                                   reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    if (accepted < 0) return;
+    std::vector<u8> buffer(256);
+    const auto got = ::recv(accepted, reinterpret_cast<char*>(buffer.data()), buffer.size(), 0);
+    if (got > 0) request_seen.assign(buffer.begin(), buffer.begin() + got);
+    const std::string answer = "HTTP/1.0 200 OK\r\n\r\nmanifest";
+    ::send(accepted, answer.data(), answer.size(), 0);
+    ::shutdown(accepted, SHUT_WR);
+    ::recv(accepted, reinterpret_cast<char*>(buffer.data()), buffer.size(), 0);
+    ::close(accepted);
+  });
+
+  Collector out;
+  VirtualNetworkConfig config;
+  config.upstream_port_offset = i32{real_port} - 80;
+  VirtualRouter router(config, [&](std::vector<u8> f) { out.Push(std::move(f)); });
+  const u32 guest = config.first_lease;
+  auto segment = [&](u8 flags, u32 seq, u32 ack, const std::string& data = {}) {
+    std::vector<u8> s;
+    Put16(s, 40000);
+    Put16(s, 80);
+    Put32(s, seq);
+    Put32(s, ack);
+    s.push_back(5 << 4);
+    s.push_back(flags);
+    Put16(s, 8192);
+    Put16(s, 0);
+    Put16(s, 0);
+    s.insert(s.end(), data.begin(), data.end());
+    router.Transmit(Ethernet(config.router_mac, 0x0800, Ipv4(6, guest, config.service, s)));
+  };
+  constexpr size_t kTcp = 14 + 20;
+
+  segment(0x02, 1000, 0);
+  auto syn_ack = out.Pop();
+  REQUIRE(syn_ack.size() >= kTcp + 24);
+  CHECK(syn_ack[kTcp + 13] == 0x12);
+  CHECK(Get32(syn_ack, kTcp + 8) == 1001);
+  const u32 server_seq = Get32(syn_ack, kTcp + 4) + 1;
+
+  const std::string request = "GET /content/fffe07d1/x HTTP/1.0\r\n\r\n";
+  segment(0x18, 1001, server_seq, request);
+  auto ack = out.Pop();
+  REQUIRE(ack.size() >= kTcp + 20);
+  CHECK(Get32(ack, kTcp + 8) == 1001 + request.size());
+
+  // The answer, then the service's FIN.
+  std::string answer;
+  bool fin = false;
+  u32 next = server_seq;
+  for (int i = 0; i < 4 && !fin; ++i) {
+    auto frame = out.Pop();
+    REQUIRE(frame.size() >= kTcp + 20);
+    CHECK(Get32(frame, kTcp + 4) == next);
+    const size_t header = (frame[kTcp + 12] >> 4) * 4u;
+    const size_t total = Get16(frame, 16) - 20u;
+    answer.append(frame.begin() + kTcp + header, frame.begin() + kTcp + total);
+    next += static_cast<u32>(total - header);
+    fin = frame[kTcp + 13] & 0x01;
+  }
+  CHECK(fin);
+  CHECK(answer == "HTTP/1.0 200 OK\r\n\r\nmanifest");
+  segment(0x11, 1001 + static_cast<u32>(request.size()), next + 1);
+  server.join();
+  CHECK(std::string(request_seen.begin(), request_seen.end()) == request);
+}
+#endif

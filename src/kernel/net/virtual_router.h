@@ -39,10 +39,13 @@ constexpr u32 MakeIpv4(u8 a, u8 b, u8 c, u8 d) {
  * The network the guest sees on the other end of its Ethernet cable.
  *
  * The router answers ARP for its own addresses, leases addresses over DHCP, answers DNS, answers
- * ICMP echo, and carries UDP between the guest and one upstream host. Host names ending in one of
- * service_suffixes resolve to service; datagrams to service:port go to upstream_host at
- * port + upstream_port_offset, and the replies come back from service:port. Every other name is
- * NXDOMAIN, every other destination is dropped, and TCP connections are refused with a reset.
+ * ICMP echo, and carries UDP and TCP between the guest and one upstream host. Host names ending in
+ * one of service_suffixes resolve to service; datagrams to service:port go to upstream_host at
+ * port + upstream_port_offset, and the replies come back from service:port. A TCP connection to
+ * service:port is carried over a host TCP connection to the same upstream port: the router ends
+ * the guest's TCP itself (in-order data, no retransmission on the lossless link) and relays the
+ * bytes. Every other name is NXDOMAIN, every other destination is dropped, and TCP connections
+ * elsewhere, or that the upstream host refuses, are refused with a reset.
  */
 struct VirtualNetworkConfig {
   MacAddress router_mac{0x02, 0x52, 0x45, 0x58, 0x4E, 0x01};
@@ -67,6 +70,7 @@ struct VirtualNetworkStats {
   u64 udp_to_upstream = 0;
   u64 udp_from_upstream = 0;
   u64 tcp_resets = 0;
+  u64 tcp_connections = 0;
 };
 
 class VirtualRouter {
@@ -111,6 +115,15 @@ class VirtualRouter {
     rex::platform::Socket socket;
     std::chrono::steady_clock::time_point last_used;
   };
+  struct TcpFlow {
+    rex::platform::Socket socket;
+    MacAddress guest_mac{};
+    u32 send_next = 0;     // the router's next sequence number toward the guest
+    u32 receive_next = 0;  // the next guest byte the router expects
+    bool guest_closed = false;
+    bool upstream_closed = false;
+    std::chrono::steady_clock::time_point last_used;
+  };
   struct FragmentKey {
     u32 source;
     u32 destination;
@@ -137,6 +150,11 @@ class VirtualRouter {
                  std::span<const u8> message);
   void ForwardUpstream(u32 source, u16 source_port, u16 service_port,
                        std::span<const u8> payload);
+  void ResetTcp(const MacAddress& mac, u32 source, u16 source_port, u32 destination,
+                u16 destination_port, u32 sequence, u32 acknowledged, u8 flags, size_t data);
+  void SendTcp(const MacAddress& mac, const FlowKey& key, const TcpFlow& flow, u8 flags,
+               std::span<const u8> data = {}, u32 sequence = 0, bool syn = false);
+  void ReadTcpUpstream(const FlowKey& key, TcpFlow& flow, std::vector<u8>& buffer);
 
   /** Sends an IPv4 packet to the guest, fragmenting it to the link MTU. */
   void SendIpv4(const MacAddress& destination_mac, u8 protocol, u32 source, u32 destination,
@@ -162,6 +180,7 @@ class VirtualRouter {
   std::map<MacAddress, u32> leases_;
   std::map<u32, MacAddress> neighbours_;
   std::map<FlowKey, Flow> flows_;
+  std::map<FlowKey, TcpFlow> tcp_flows_;
   std::map<FragmentKey, Fragments> fragments_;
   u16 next_ip_id_ = 1;
   VirtualNetworkStats stats_;

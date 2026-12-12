@@ -14,6 +14,7 @@
 #include <algorithm>
 #include <cstring>
 #include <format>
+#include <thread>
 
 #include <rex/platform.h>
 
@@ -203,6 +204,7 @@ void VirtualRouter::Stop() {
     upstream_thread_.join();
   std::lock_guard lock(mutex_);
   flows_.clear();
+  tcp_flows_.clear();
 }
 
 VirtualNetworkStats VirtualRouter::GetStats() const {
@@ -371,21 +373,9 @@ void VirtualRouter::HandleUdp(const MacAddress& source_mac, u32 source, u32 dest
   }
 }
 
-void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 destination,
-                              std::span<const u8> segment) {
-  if (segment.size() < 20) {
-    ++stats_.dropped;
-    return;
-  }
-  const u16 source_port = Load16(segment.data());
-  const u16 destination_port = Load16(segment.data() + 2);
-  const u32 sequence = Load32(segment.data() + 4);
-  const u32 acknowledged = Load32(segment.data() + 8);
-  const u8 flags = segment[13];
-  if (flags & 0x04) return;  // never answer a reset
-  REXKRNL_WARN("NET refuse TCP {}:{} -> {}:{} (TCP is not carried)", Ip(source), source_port,
-               Ip(destination), destination_port);
-  const size_t data = segment.size() - (segment[12] >> 4) * 4u;
+void VirtualRouter::ResetTcp(const MacAddress& mac, u32 source, u16 source_port, u32 destination,
+                             u16 destination_port, u32 sequence, u32 acknowledged, u8 flags,
+                             size_t data) {
   std::vector<u8> reset(20, 0);
   Store16(reset.data(), destination_port);
   Store16(reset.data() + 2, source_port);
@@ -400,7 +390,158 @@ void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 dest
   reset[12] = 5 << 4;
   Store16(reset.data() + 16, TransportChecksum(destination, source, kProtocolTcp, reset));
   ++stats_.tcp_resets;
-  SendIpv4(source_mac, kProtocolTcp, destination, source, reset);
+  SendIpv4(mac, kProtocolTcp, destination, source, reset);
+}
+
+void VirtualRouter::SendTcp(const MacAddress& mac, const FlowKey& key, const TcpFlow& flow,
+                            u8 flags, std::span<const u8> data, u32 sequence, bool syn) {
+  std::vector<u8> segment(syn ? 24 : 20, 0);
+  Store16(segment.data(), key.service_port);
+  Store16(segment.data() + 2, key.guest_port);
+  Store32(segment.data() + 4, syn ? sequence : flow.send_next);
+  Store32(segment.data() + 8, flow.receive_next);
+  segment[12] = static_cast<u8>((segment.size() / 4) << 4);
+  segment[13] = flags;
+  Store16(segment.data() + 14, 0xFFFF);
+  if (syn) {  // maximum segment size: what fits the link MTU
+    segment[20] = 2;
+    segment[21] = 4;
+    Store16(segment.data() + 22, static_cast<u16>(kMtu - 40));
+  }
+  segment.insert(segment.end(), data.begin(), data.end());
+  Store16(segment.data() + 16,
+          TransportChecksum(config_.service, key.guest_ip, kProtocolTcp, segment));
+  SendIpv4(mac, kProtocolTcp, config_.service, key.guest_ip, segment);
+}
+
+void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 destination,
+                              std::span<const u8> segment) {
+  if (segment.size() < 20 || (segment[12] >> 4) * 4u > segment.size()) {
+    ++stats_.dropped;
+    return;
+  }
+  const u16 source_port = Load16(segment.data());
+  const u16 destination_port = Load16(segment.data() + 2);
+  const u32 sequence = Load32(segment.data() + 4);
+  const u32 acknowledged = Load32(segment.data() + 8);
+  const u8 flags = segment[13];
+  const auto data = segment.subspan((segment[12] >> 4) * 4u);
+  const FlowKey key{source, source_port, destination_port};
+  auto it = tcp_flows_.find(key);
+
+  if (flags & 0x04) {  // the guest reset the connection: drop it, never answer
+    if (it != tcp_flows_.end()) tcp_flows_.erase(it);
+    return;
+  }
+  if (destination != config_.service) {
+    REXKRNL_WARN("NET refuse TCP {}:{} -> {}:{} (no route)", Ip(source), source_port,
+                 Ip(destination), destination_port);
+    ResetTcp(source_mac, source, source_port, destination, destination_port, sequence,
+             acknowledged, flags, data.size());
+    return;
+  }
+
+  if ((flags & 0x02) && !(flags & 0x10)) {  // SYN
+    if (it != tcp_flows_.end()) {  // a repeated SYN: answer it again
+      SendTcp(source_mac, key, it->second, 0x12, {}, it->second.send_next - 1, true);
+      return;
+    }
+    const i32 port = i32{destination_port} + config_.upstream_port_offset;
+    auto socket = rex::platform::Socket::Create(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+    sockaddr_in to;
+    std::memcpy(&to, upstream_address_.data(), sizeof(to));
+    to.sin_port = htons(static_cast<u16>(port));
+    if (!upstream_valid_ || port <= 0 || port > 0xFFFF || !socket.IsValid() ||
+        socket.Connect(reinterpret_cast<const sockaddr*>(&to), sizeof(to)) != 0) {
+      REXKRNL_WARN("NET refuse TCP {}:{} -> service:{} (upstream {}:{} refused)", Ip(source),
+                   source_port, destination_port, config_.upstream_host, port);
+      ResetTcp(source_mac, source, source_port, destination, destination_port, sequence,
+               acknowledged, flags, data.size());
+      return;
+    }
+#if REX_PLATFORM_WIN32
+    u_long nonblocking = 1;
+#else
+    int nonblocking = 1;
+#endif
+    socket.IOCTL(static_cast<u32>(FIONBIO), reinterpret_cast<u8*>(&nonblocking));
+    TcpFlow flow;
+    flow.socket = std::move(socket);
+    flow.guest_mac = source_mac;
+    const u32 isn = 0x52455800u ^ (u32{source_port} << 8) ^ static_cast<u32>(stats_.frames_in);
+    flow.send_next = isn + 1;
+    flow.receive_next = sequence + 1;
+    flow.last_used = std::chrono::steady_clock::now();
+    REXKRNL_INFO("NET TCP {}:{} -> service:{} via {}:{}", Ip(source), source_port,
+                 destination_port, config_.upstream_host, port);
+    ++stats_.tcp_connections;
+    it = tcp_flows_.emplace(key, std::move(flow)).first;
+    SendTcp(source_mac, key, it->second, 0x12, {}, isn, true);
+    wake_.notify_all();
+    return;
+  }
+  if (it == tcp_flows_.end()) {
+    ResetTcp(source_mac, source, source_port, destination, destination_port, sequence,
+             acknowledged, flags, data.size());
+    return;
+  }
+  TcpFlow& flow = it->second;
+  flow.last_used = std::chrono::steady_clock::now();
+  if (sequence != flow.receive_next) {  // out of order or repeated: acknowledge what we have
+    if (!data.empty() || (flags & 0x01)) SendTcp(source_mac, key, flow, 0x10);
+    return;
+  }
+  if (!data.empty()) {
+    size_t sent = 0;
+    int stalls = 0;
+    while (sent < data.size()) {
+      const i32 n = flow.socket.Send(data.data() + sent, static_cast<i32>(data.size() - sent), 0);
+      if (n <= 0) {
+        // A full host send buffer (the socket is nonblocking): give the service a moment.
+        if (n < 0 && ++stalls < 1000) {
+          std::this_thread::sleep_for(std::chrono::milliseconds(1));
+          continue;
+        }
+        REXKRNL_WARN("NET TCP send to service:{} failed (error {})", destination_port,
+                     rex::platform::GetSocketError());
+        ResetTcp(source_mac, source, source_port, destination, destination_port, sequence,
+                 acknowledged, flags, data.size());
+        tcp_flows_.erase(it);
+        return;
+      }
+      sent += static_cast<size_t>(n);
+    }
+    flow.receive_next += static_cast<u32>(data.size());
+  }
+  if (flags & 0x01) {  // FIN: the guest sends no more
+    flow.receive_next += 1;
+    flow.guest_closed = true;
+    flow.socket.Shutdown(1);
+  }
+  if (!data.empty() || (flags & 0x01)) SendTcp(source_mac, key, flow, 0x10);
+  if (flow.guest_closed && flow.upstream_closed) tcp_flows_.erase(it);
+}
+
+void VirtualRouter::ReadTcpUpstream(const FlowKey& key, TcpFlow& flow, std::vector<u8>& buffer) {
+  constexpr size_t kSegment = kMtu - 40;
+  for (;;) {
+    const i32 got = flow.socket.Recv(buffer.data(), static_cast<i32>(buffer.size()), 0);
+    if (got < 0) return;  // would block
+    flow.last_used = std::chrono::steady_clock::now();
+    if (got == 0) {
+      if (!flow.upstream_closed) {
+        flow.upstream_closed = true;
+        SendTcp(flow.guest_mac, key, flow, 0x11);
+        flow.send_next += 1;
+      }
+      return;
+    }
+    for (size_t at = 0; at < static_cast<size_t>(got); at += kSegment) {
+      const size_t n = std::min(kSegment, static_cast<size_t>(got) - at);
+      SendTcp(flow.guest_mac, key, flow, 0x18, std::span<const u8>(buffer.data() + at, n));
+      flow.send_next += static_cast<u32>(n);
+    }
+  }
 }
 
 void VirtualRouter::HandleIcmp(const MacAddress& source_mac, u32 source, u32 destination,
@@ -639,6 +780,13 @@ void VirtualRouter::UpstreamLoop() {
   while (!stopping_) {
     const auto now = std::chrono::steady_clock::now();
     std::erase_if(flows_, [&](const auto& e) { return now - e.second.last_used > kFlowIdle; });
+    std::erase_if(tcp_flows_, [&](const auto& e) {
+      return now - e.second.last_used > kFlowIdle ||
+             (e.second.guest_closed && e.second.upstream_closed);
+    });
+    for (auto& [key, flow] : tcp_flows_) {
+      if (!flow.upstream_closed) ReadTcpUpstream(key, flow, buffer);
+    }
     std::vector<FlowKey> keys;
     std::vector<rex::platform::SocketWait> waits;
     for (const auto& [key, flow] : flows_) {
