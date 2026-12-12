@@ -28,6 +28,7 @@ namespace {
 constexpr std::string_view kGamePartition = "\\Device\\Harddisk0\\Partition1";
 constexpr std::string_view kUpdatePartition = "\\Device\\Harddisk0\\PartitionUpdate";
 constexpr std::string_view kHarddisk = "\\Device\\Harddisk0";
+constexpr std::string_view kSystemExtPartition = "\\Device\\Harddisk0\\SystemExtPartition";
 constexpr size_t kMaxLinkDepth = 64;
 
 Access ExpandAccess(Access access) {
@@ -453,7 +454,8 @@ std::optional<std::string> FileSystem::TranslateLink(std::string_view path) cons
 
 Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& game_root,
                                                  const std::filesystem::path& update_root,
-                                                 MountFlags game_flags) {
+                                                 MountFlags game_flags,
+                                                 const std::filesystem::path& system_ext_root) {
   std::lock_guard lock(mutex_);
   Clear();
   std::error_code ec;
@@ -481,6 +483,20 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
         REXFS_WARN("update_data_root is not mounted, {}", mounted.error().message);
       }
     }
+  }
+
+  // The system extended partition the kernel mounts at boot on a console whose hard disk holds
+  // one: XAM's package manager looks for system.manifest and the system update's packages there.
+  // It is ahead of the Harddisk0 mount, which would otherwise cover it.
+  if (!system_ext_root.empty()) {
+    const std::filesystem::path system_ext_path = std::filesystem::absolute(system_ext_root, ec);
+    if (!std::filesystem::is_directory(system_ext_path, ec)) {
+      return Err(BuildError(FileSystemError::kNotFound,
+                            std::format("system_ext_root '{}' is not a folder",
+                                        string::PathToUTF8(system_ext_root))));
+    }
+    REX_TRY_VOID(Mount({std::string(kSystemExtPartition), ProviderType::kHostDirectory,
+                        system_ext_path, MountFlags::kWritable, {}}));
   }
 
   return Mount({std::string(kHarddisk),

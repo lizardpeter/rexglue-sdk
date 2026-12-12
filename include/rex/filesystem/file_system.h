@@ -95,11 +95,13 @@ class IFileSystem : public NonCopyable {
    *
    * @param game_root The host folder of the game files.
    * @param update_root The host folder of the title update files, empty for none.
-   * @return kNotFound when game_root is empty or not a folder.
+   * @param system_ext_root The host folder of the system extended partition, empty for none.
+   * @return kNotFound when game_root is empty or not a folder, or system_ext_root is set and not a
+   *         folder.
    */
   [[nodiscard]] virtual Result<void> ConfigureStandardMounts(
       const std::filesystem::path& game_root, const std::filesystem::path& update_root,
-      MountFlags game_flags) = 0;
+      MountFlags game_flags, const std::filesystem::path& system_ext_root = {}) = 0;
 
   /** Removes every mount and every link. */
   virtual void Clear() = 0;

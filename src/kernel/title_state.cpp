@@ -105,6 +105,7 @@ void TitleState::ResolveRoots() {
       paths.game_writable.Get() ? filesystem::MountFlags::kWritable : filesystem::MountFlags::kNone;
   user_data_root_ = REX_PATHS().user_root.Get();
   update_data_root_ = paths.update_root.Get();
+  system_ext_root_ = paths.system_ext_root.Get();
   metadata_root_ = paths.metadata_root.GetLayer() == SettingLayer::kDefault
                        ? std::filesystem::path()
                        : paths.metadata_root.Get();
@@ -236,7 +237,8 @@ Result<void> TitleState::LoadKernel() {
     REXSYS_WARN("TitleRuntime::Load: no game_data_root, the standard mounts are skipped");
   } else {
     if (auto mounted =
-            file_system_->ConfigureStandardMounts(game_data_root_, update_data_root_, game_flags_);
+            file_system_->ConfigureStandardMounts(game_data_root_, update_data_root_, game_flags_,
+                                                  system_ext_root_);
         !mounted) {
       return fail(X_STATUS_UNSUCCESSFUL, mounted.error().message);
     }

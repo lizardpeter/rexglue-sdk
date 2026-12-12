@@ -508,6 +508,7 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   filesystem::MountFlags game_flags_ = filesystem::MountFlags::kNone;
   std::filesystem::path user_data_root_;
   std::filesystem::path update_data_root_;
+  std::filesystem::path system_ext_root_;
   std::filesystem::path metadata_root_;
 
   rex::ui::IUISystem* ui_ = nullptr;

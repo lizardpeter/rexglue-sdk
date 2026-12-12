@@ -43,7 +43,9 @@ class FileSystem final : public IFileSystem {
   [[nodiscard]] std::optional<std::string> FindLink(std::string_view path) const override;
   [[nodiscard]] Result<void> ConfigureStandardMounts(const std::filesystem::path& game_root,
                                                      const std::filesystem::path& update_root,
-                                                     MountFlags game_flags) override;
+                                                     MountFlags game_flags,
+                                                     const std::filesystem::path& system_ext_root =
+                                                         {}) override;
   void Clear() override;
   [[nodiscard]] Result<Opened> Open(std::string_view path, const OpenOptions& options) override;
   [[nodiscard]] Result<Opened> OpenRelative(IFile& root, std::string_view path,

@@ -26,6 +26,10 @@ class REX_KERNEL_API TitlePaths final : public SettingOwner {
               kUntilLaunch);
   REX_SETTING(std::filesystem::path, update_root, "", "Title update files, empty for none",
               kUntilLaunch);
+  REX_SETTING(std::filesystem::path, system_ext_root, "",
+              "The console's system extended partition (the system update's $SystemUpdate files), "
+              "mounted read write at \\Device\\Harddisk0\\SystemExtPartition, empty for none",
+              kUntilLaunch);
   REX_SETTING(std::filesystem::path, metadata_root, "{app.root}/metadata",
               "Achievement icons and other title metadata", kUntilLaunch);
   REX_SETTING(std::string, entry, "default.xex",

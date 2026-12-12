@@ -372,6 +372,31 @@ REX_TEST_CASE("Standard mounts serve game, d, update and the null paths", "[file
   CHECK(CodeOf(missing.error()) == FileSystemError::kNotFound);
 }
 
+REX_TEST_CASE("Standard mounts serve the system extended partition ahead of Harddisk0",
+              "[filesystem][mounts]") {
+  Fixture fixture;
+  WriteHost(fixture.GetTemp() / "game" / "default.xex", "xex");
+  WriteHost(fixture.GetTemp() / "sep" / "system.manifest", "manifest");
+  const std::filesystem::path game_root = fixture.GetTemp() / "game";
+  const std::filesystem::path sep_root = fixture.GetTemp() / "sep";
+  REQUIRE(fixture.GetFileSystem().ConfigureStandardMounts(game_root, {}, MountFlags::kNone,
+                                                          sep_root));
+  CHECK(ReadText(*fixture.Open("\\Device\\Harddisk0\\SystemExtPartition\\system.manifest")
+                      .file) == "manifest");
+  CHECK(fixture.GetFileSystem().Open("\\Device\\Harddisk0\\SystemExtPartition", {}));
+  // XAM's package manager deletes obsolete packages there, as on a console.
+  REQUIRE(fixture.GetFileSystem().Open(
+      "\\Device\\Harddisk0\\SystemExtPartition\\new.bin",
+      {.disposition = Disposition::kCreate, .access = Access::kWriteAccess}));
+  CHECK(std::filesystem::exists(sep_root / "new.bin"));
+  CHECK(fixture.Open("\\Device\\Harddisk0\\Cache0").file->GetInfo().size == 0);
+
+  auto missing = fixture.GetFileSystem().ConfigureStandardMounts(
+      game_root, {}, MountFlags::kNone, fixture.GetTemp() / "no-sep");
+  REQUIRE_FALSE(missing);
+  CHECK(CodeOf(missing.error()) == FileSystemError::kNotFound);
+}
+
 REX_TEST_CASE("the game partition is read only", "[filesystem][mounts]") {
   Fixture fixture;
   std::filesystem::create_directories(fixture.GetTemp() / "game");
