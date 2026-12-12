@@ -2911,3 +2911,18 @@ REX_TEST_CASE("metro_io_runtime: XeKeysVerifyRSASignature checks the system mani
     CHECK(c.Kernel("XeKeysVerifyRSASignature",{0,0,signature})==0);
   });
 }
+
+REX_TEST_CASE("metro_io_runtime: the kernel reports the 17559 version and its base",
+              "[kernel][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // XboxKrnlVersion (0x158) and XboxKrnlBaseVersion (0x157): u16 major, minor, build, qfe.
+    const u32 version = ExportedType(c, 0x158), base = ExportedType(c, 0x157);
+    REQUIRE(version);
+    REQUIRE(base);
+    CHECK(c.Load32(version) == 0x00020000u);
+    CHECK(c.Load32(version + 4) == (17559u << 16));
+    CHECK(c.Load32(base) == 0x00020000u);
+    CHECK(c.Load32(base + 4) == (1888u << 16));
+  });
+}

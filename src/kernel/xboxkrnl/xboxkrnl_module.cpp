@@ -113,14 +113,24 @@ X_HANDLE CreateXboxkrnlModule(TitleRuntime& runtime) {
   std::memset(lp_ex_loaded_command_line, 0, command_line_length);
   std::memcpy(lp_ex_loaded_command_line, command_line.c_str(), command_line.length());
 
-  // Titles only compare the version with >=.
+  // The hosted system is the 17559 kernel: XboxKrnlVersion 2.0.17559.0 over the 2.0.1888.0 base,
+  // as the retail kernel image holds them (image + 0x44C and + 0x454). XAM builds the console's
+  // system version from it, and the package manager accepts only a system manifest written for
+  // that version (the 17559 system.manifest expects 0x20449700).
   u32 p_xbox_krnl_version = mem->SystemHeapAlloc(sizeof(X_KERNEL_VERSION));
   auto* kernel_version = mem->TranslateVirtual<X_KERNEL_VERSION*>(p_xbox_krnl_version);
   module.SetVariable(0x0158, p_xbox_krnl_version);
   kernel_version->major = 2;
-  kernel_version->minor = 0xFFFF;
-  kernel_version->build = 0xFFFF;
-  kernel_version->qfe = 0x8000;
+  kernel_version->minor = 0;
+  kernel_version->build = 17559;
+  kernel_version->qfe = 0;
+  u32 p_xbox_krnl_base_version = mem->SystemHeapAlloc(sizeof(X_KERNEL_VERSION));
+  auto* base_version = mem->TranslateVirtual<X_KERNEL_VERSION*>(p_xbox_krnl_base_version);
+  module.SetVariable(0x0157, p_xbox_krnl_base_version);
+  base_version->major = 2;
+  base_version->minor = 0;
+  base_version->build = 1888;
+  base_version->qfe = 0;
 
   // Updated at 1 ms intervals by a system timer.
   u32 p_ke_time_stamp_bundle = mem->SystemHeapAlloc(sizeof(X_KE_TIMESTAMP_BUNDLE));
