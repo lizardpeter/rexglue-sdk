@@ -258,3 +258,23 @@ REX_TEST_CASE("A return with nothing after it is not a cut", "[codegen][scanner]
   const BlockDiscoveryResult result = fixture.Discover({kBase});
   CHECK_FALSE(FindReturnCut(result, kBase).has_value());
 }
+
+REX_TEST_CASE("A table without bounds ends at an entry inside the next function",
+              "[codegen][scanner]") {
+  // No bounds check before the bctr: the entries after the real ones (here one inside the next
+  // function's body) are not cases. A case that is the next function's entry is a tail jump.
+  constexpr u32 kTable = kBase + 32;
+  constexpr u32 kHigh = (kTable + 0x8000) >> 16;
+  constexpr u32 kLow = kTable & 0xFFFF;
+  constexpr u32 kNext = kBase + 48;
+  ScannerFixture fixture({0x3D600000 | kHigh, 0x396B0000 | kLow, kSlwiR10R3Two, kLwzxR10R11R10,
+                          kMtctrR10, kBctr, kLiR3One, kBlr, kBase + 24, kNext, kBase + 24,
+                          kNext + 4, kLiR3Two, kBlr});
+  const CodeRegion* region = fixture.ctx->GetDecoded().FindRegionContaining(kBase);
+  REQUIRE(region != nullptr);
+  const BlockDiscoveryResult result = DiscoverBlocks(
+      fixture.ctx->GetDecoded(), fixture.ctx->GetLimits(), kBase, *region, {kBase, kNext}, 32,
+      nullptr);
+  REQUIRE(result.jump_tables.size() == 1);
+  CHECK(result.jump_tables[0].targets == std::vector<u32>{kBase + 24, kNext, kBase + 24});
+}

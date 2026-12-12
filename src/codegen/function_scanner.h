@@ -91,10 +91,14 @@ std::optional<u32> FindReturnCut(const BlockDiscoveryResult& result, u32 entry_p
  * SHORTOFFSET (lhzx and add, a 16 bit offset).
  *
  * @param containing_region Code region for validation
+ * @param known_functions Known function entries. A table with no bounds check ends at the first
+ *        entry inside the next known function after func_end, other than its entry (a tail
+ *        jump to it).
  * @return JumpTable if detected, empty optional otherwise
  */
 std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& limits,
                                          u32 bctr_addr, const CodeRegion& containing_region,
-                                         u32 func_start, u32 func_end);
+                                         u32 func_start, u32 func_end,
+                                         const std::unordered_set<u32>* known_functions = nullptr);
 
 }  // namespace rex::codegen

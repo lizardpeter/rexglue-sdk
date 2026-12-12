@@ -195,7 +195,8 @@ Bounds ScanForBounds(DecodedBinary& decoded, const Limits& limits, u32 bctr_addr
  */
 std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& limits,
                                          u32 bctr_addr, const CodeRegion& containing_region,
-                                         u32 func_start, u32 func_end) {
+                                         u32 func_start, u32 func_end,
+                                         const std::unordered_set<u32>* known_functions) {
   using namespace rex::codegen::detail;
 
   const int k_max_backward_scan = static_cast<int>(limits.backward_scan_limit);
@@ -447,6 +448,15 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
   jt.table_address = table_addr;
   jt.index_register = final_index_reg;
 
+  // The first known function entry at or after this function's end.
+  u32 next_function = UINT32_MAX;
+  if (known_functions) {
+    for (u32 entry : *known_functions) {
+      if (entry >= func_end && entry > func_start && entry < next_function)
+        next_function = entry;
+    }
+  }
+
   REXCG_TRACE(
       "detectJumpTable: bctr=0x{:08X} reading {} entries from table=0x{:08X} base=0x{:08X} type={}",
       bctr_addr, entry_count, table_addr, base_addr, static_cast<int>(table_type));
@@ -523,6 +533,21 @@ std::optional<JumpTable> DetectJumpTable(DecodedBinary& decoded, const Limits& l
     if (target < func_start) {
       REXCG_TRACE("detectJumpTable: bctr=0x{:08X} entry[{}] target=0x{:08X} < funcStart=0x{:08X}",
                   bctr_addr, i, target, func_start);
+      if (jt.targets.empty())
+        return std::nullopt;
+      break;
+    }
+
+    // Without a bounds check the table length is unknown, and reading on runs into the data
+    // after it (often the next function's own table). Case blocks may sit past the function's
+    // end, but not inside the next known function: an entry that lands in it anywhere but at
+    // its entry (a tail jump) ends the table.
+    if (!bounds.found && known_functions && target >= next_function &&
+        !known_functions->contains(target)) {
+      REXCG_TRACE(
+          "detectJumpTable: bctr=0x{:08X} entry[{}] target=0x{:08X} is inside the next function "
+          "0x{:08X} of an unbounded table",
+          bctr_addr, i, target, next_function);
       if (jt.targets.empty())
         return std::nullopt;
       break;
@@ -665,7 +690,8 @@ BlockDiscoveryResult DiscoverBlocks(
             }
           }
           if (!jt) {
-            jt = DetectJumpTable(decoded, limits, addr, containing_region, entry_point, func_end);
+            jt = DetectJumpTable(decoded, limits, addr, containing_region, entry_point, func_end,
+                                 &known_functions);
           }
           if (jt) {
             REXCG_TRACE("discoverBlocks: detected jump table at bctr 0x{:08X} with {} targets",
