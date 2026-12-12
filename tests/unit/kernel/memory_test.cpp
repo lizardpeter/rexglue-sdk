@@ -11,6 +11,7 @@
 #include "rex_test.h"
 
 #include <rex/kernel/types/status.h>
+#include <rex/kernel/thread_state.h>
 
 #include "kernel_fixture.h"
 
@@ -285,5 +286,24 @@ REX_TEST_CASE("metro_vm: invalid pointers ranges and selectors fail without writ
     CHECK(c.Load32(n)==0xffffffff);
     c.Store32(n,0);
     CHECK(c.Kernel("NtFreeVirtualMemory",{a,n,0x8000,3})==0);
+  });
+}
+
+REX_TEST_CASE("memory: every committed readable image page is valid to KeGetImagePageTableEntry",
+              "[kernel][memory]") {
+  // The 17559 images' Lua runtime checks bit 0 for any image string (Guide.TFA at 90100000,
+  // the dashboard at 92000000); a free page never has it.
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto* heap = rex::kernel::ThreadState::Get()->GetAddressSpace()->LookupHeap(0x90100000);
+    REQUIRE(heap);
+    for (const u32 image : {0x90100000u, 0x92000000u}) {
+      REQUIRE(heap->AllocFixed(image, 0x1000, 0x1000,
+                               rex::kernel::kMemoryAllocationReserve |
+                                   rex::kernel::kMemoryAllocationCommit,
+                               rex::kernel::kMemoryProtectRead));
+      CHECK((c.Kernel("KeGetImagePageTableEntry", {image + 0x10}) & 1) == 1);
+    }
+    CHECK((c.Kernel("KeGetImagePageTableEntry", {0x90200000}) & 1) == 0);
   });
 }

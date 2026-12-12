@@ -782,17 +782,15 @@ u32 KeGetImagePageTableEntry_entry(MappedVoid address) {
   result /= heap->GetPageSize();
   if (heap->GetPageSize() < 65536) {
     result |= 0x40000000;
-    // Retail 17559's Lua buffer check requires bit 0 for readable
-    // committed pages of the dashboard image. Never grant it to free
-    // or inaccessible pages.
-    const u32 guest = address.GetGuestAddress();
-    if (guest >= 0x92000000 && guest < 0x93028000) {
-      kernel::HeapAllocation region{};
-      if (heap->QueryRegionInfo(guest, &region) &&
-          (region.state & kernel::kMemoryAllocationCommit) &&
-          (region.protect & kernel::kMemoryProtectRead)) {
-        result |= 1;
-      }
+    // Bit 0 marks a committed, readable image page. The Lua runtime in the 17559 images
+    // (dashboard, Guide applications) checks it for every string it takes from image memory
+    // (Guide.TFA 9012BF68) and bugchecks 0xF7 without it, so it holds for every image in the
+    // 4 KB XEX heap, not one of them. Free or inaccessible pages never get it.
+    kernel::HeapAllocation region{};
+    if (heap->QueryRegionInfo(address.GetGuestAddress(), &region) &&
+        (region.state & kernel::kMemoryAllocationCommit) &&
+        (region.protect & kernel::kMemoryProtectRead)) {
+      result |= 1;
     }
   }
   return result & 0x400FFFFF;
