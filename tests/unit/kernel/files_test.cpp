@@ -2881,3 +2881,33 @@ REX_TEST_CASE("metro_io_runtime: Diffie-Hellman in the default 768-bit group",
     CHECK(c.Kernel("XeCryptBnDwLeDhModExp", {base, exponent, output, group}) == 0);
   });
 }
+
+
+REX_TEST_CASE("metro_io_runtime: XeKeysVerifyRSASignature checks the system manifest key",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // The SHA1 of the 17559 system.manifest body and its signature, as the manifest holds them.
+    constexpr u32 hash_words[]={
+    0x4F47E834u, 0xDAF7DACEu, 0xF9B9FFF6u, 0xC0624FCEu, 0xBAD4ADCBu
+    };
+    constexpr u32 signature_words[]={
+    0x3C1B9F51u, 0x8A9D402Fu, 0xE3907B13u, 0x65095919u, 0xFCD2A037u, 0x659A6591u, 0x3916AF2Eu, 0x48E02FB4u,
+    0x4EA8C2D2u, 0xBB7BAFE8u, 0x66C48863u, 0x70DD837Fu, 0x2C903844u, 0x24970C15u, 0xFE877263u, 0x8F0731CBu,
+    0x6E3E3B4Eu, 0x5F48FA4Au, 0xAB76263Au, 0x1F68E5EDu, 0x3D86260Bu, 0xAA1BE338u, 0x68FD649Cu, 0xE8F6767Cu,
+    0xA164ECF5u, 0xDCCF8060u, 0x71538F47u, 0xB5720ED6u, 0x4C637A0Fu, 0x6DCC5916u, 0xAE9F4619u, 0xF6B9C504u,
+    0x4BF6516Eu, 0x6FC633F0u, 0xF3B8BD65u, 0x60A08CBFu, 0x47277A13u, 0x309FC1BEu, 0xB6725192u, 0x505DE11Bu,
+    0x62C486CCu, 0x93E57429u, 0x68B2F7EAu, 0x19DE8C3Eu, 0x63D6277Fu, 0x61DAA3B9u, 0x2A5EA6AFu, 0xC6E70F44u,
+    0x36555FFDu, 0x6501A0B5u, 0x8DA74B8Fu, 0x04AB1692u, 0xBB1D7A5Eu, 0x0B4A50B7u, 0x6E3E32CFu, 0x43E70EF6u,
+    0xDC7FD2CAu, 0xC3E3BD94u, 0x0A115ABCu, 0xD42CAD3Du, 0x81919D9Bu, 0xFF9C9428u, 0x8E2E8143u, 0x2404AE78u
+    };
+    const u32 hash=c.Alloc(20),signature=c.Alloc(0x100);
+    for (u32 i=0;i<5;++i) c.Store32(hash+i*4,hash_words[i]);
+    for (u32 i=0;i<64;++i) c.Store32(signature+i*4,signature_words[i]);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{0,hash,signature})==1);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{1,hash,signature})==0);
+    c.Store32(hash,hash_words[0]^1);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{0,hash,signature})==0);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{0,0,signature})==0);
+  });
+}
