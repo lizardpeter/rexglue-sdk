@@ -236,6 +236,25 @@ REX_TEST_CASE("modules: XexUnloadImageAndExitThread unloads the module and ends 
   });
 }
 
+REX_TEST_CASE("modules: a module with code that is not recompiled is refused, not attached raw",
+              "[kernel][module]") {
+  KernelFixture fixture(PopulateImages);
+  fixture.RunOnGuestThread([](Caller& c) {
+    auto& modules = c.GetRuntime().GetModuleRegistry();
+    // No recompiled library is registered for a.xex, whose .text section is executable.
+    const u32 hmodule_ptr = c.Alloc(4);
+    c.Store32(hmodule_ptr, 0xFFFFFFFF);
+    CHECK(c.Kernel("XexLoadImage", {c.AllocString(kPathA), 8, 0, hmodule_ptr}) ==
+          rex::kernel::X_STATUS_DLL_NOT_FOUND);
+    CHECK(c.Load32(hmodule_ptr) == 0);
+    CHECK_FALSE(modules.GetModule(kPathA));
+    // A tool that only reads the module (no entry call) may still load it.
+    auto read_only = modules.LoadUserModule(kPathA, false);
+    REQUIRE(read_only);
+    modules.UnloadUserModule(*read_only, false);
+  });
+}
+
 REX_TEST_CASE("modules: the PE header pages read as zero once the module is loaded",
               "[kernel][module]") {
   KernelFixture fixture(PopulateImages);

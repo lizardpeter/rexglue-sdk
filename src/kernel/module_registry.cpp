@@ -1551,6 +1551,22 @@ Result<X_HANDLE> ModuleRegistry::LoadUserModule(std::string_view raw_name, bool 
     return Err<X_HANDLE>(StatusError(X_STATUS_DLL_NOT_FOUND));
   }
 
+  // A module the guest will run must have its code recompiled into this build. Attaching the raw
+  // image of one that does not would hand the guest entry and export addresses with no function
+  // behind them, so the load fails here, explicitly, as a missing module. Resource-only images
+  // (no executable section) still load; tools that load a module only to read it pass
+  // call_entry=false.
+  if (!recomp && call_entry && module->GetXEX() &&
+      std::ranges::any_of(module->GetXEX()->GetBinarySections(), [](const auto& section) {
+        return section.executable && section.virtual_size != 0;
+      })) {
+    REXSYS_ERROR("LoadUserModule: '{}' has code that is not recompiled into this build; "
+                 "refusing to attach its raw image", path);
+    ReleaseDependencies(*module, call_entry);
+    CloseOwned(table_, created);
+    return Err<X_HANDLE>(StatusError(X_STATUS_DLL_NOT_FOUND));
+  }
+
   if (recomp) {
     module->user.recompiled_key = recomp->guest_path;
   }
