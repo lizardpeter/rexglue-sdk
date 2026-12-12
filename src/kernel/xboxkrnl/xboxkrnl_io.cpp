@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <rex/string/path.h>
 #include <rex/filesystem/file_system_error.h>
 #include <rex/filesystem/file_stat.h>
 #include <rex/filesystem/file_open.h>
@@ -686,6 +687,19 @@ static X_STATUS LookupSymbolicLinkTarget(u32 attributes, std::string& path,
   if (!IsValidPath(path,PathUse::kExisting)) return X_STATUS_OBJECT_NAME_INVALID;
   auto& fs=*kernel::GetCurrentState().GetFileSystem();
   auto link=translate_path ? fs.TranslateLink(path) : fs.FindLink(path);
+  if (!link && translate_path) {
+    // Retail ObpTranslateSymbolicLink (8008AB08) walks the name from the root: links are
+    // followed, and at the first object that is neither a directory nor a link (a device) the
+    // rest of the name is appended. A name on a mounted device translates to itself.
+    const auto canonical=string::utf8_canonicalize_guest_path(path);
+    for (const auto& mount:fs.GetMounts()) {
+      if (string::utf8_starts_with_case(canonical,mount.path) &&
+          (canonical.size()==mount.path.size() || canonical[mount.path.size()]=='\\')) {
+        link=canonical;
+        break;
+      }
+    }
+  }
   if (!link) return X_STATUS_OBJECT_NAME_NOT_FOUND;
   resolved=std::move(*link);
   return X_STATUS_SUCCESS;

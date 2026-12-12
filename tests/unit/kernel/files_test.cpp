@@ -2051,6 +2051,14 @@ REX_TEST_CASE("metro_io_runtime: mount alias queries validate counted destinatio
             X_STATUS_SUCCESS);
     REQUIRE(c.Kernel("NtClose",{c.Load32(out)})==X_STATUS_SUCCESS);
 
+    // A name on a mounted device, with no link on the way, translates to itself.
+    c.Store32(desc,64);
+    const u32 device_name=c.AllocAttributes("\\Device\\Scratch\\profile.bin");
+    REQUIRE(translate(device_name,desc)==X_STATUS_SUCCESS);
+    CHECK(c.Load32(desc)==0x001b0040);
+    CHECK(translate(c.AllocAttributes("\\Device\\Nowhere\\x.bin"),desc)==
+          X_STATUS_OBJECT_NAME_NOT_FOUND);
+
     c.Store32(desc,0x000f0040);
     const u32 missing=c.AllocAttributes("missing:");
     CHECK(translate(missing,desc)==X_STATUS_OBJECT_NAME_NOT_FOUND);
