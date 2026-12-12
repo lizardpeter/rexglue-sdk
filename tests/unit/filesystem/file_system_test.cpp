@@ -397,6 +397,29 @@ REX_TEST_CASE("Standard mounts serve the system extended partition ahead of Hard
   CHECK(CodeOf(missing.error()) == FileSystemError::kNotFound);
 }
 
+REX_TEST_CASE("Standard mounts serve the system auxiliary partition", "[filesystem][mounts]") {
+  Fixture fixture;
+  WriteHost(fixture.GetTemp() / "game" / "default.xex", "xex");
+  WriteHost(fixture.GetTemp() / "sap" / "online" / "system.online.manifest.0D1C80138EC7534F", "som");
+  const std::filesystem::path game_root = fixture.GetTemp() / "game";
+  const std::filesystem::path sap_root = fixture.GetTemp() / "sap";
+  REQUIRE(fixture.GetFileSystem().ConfigureStandardMounts(game_root, {}, MountFlags::kNone, {},
+                                                          sap_root));
+  CHECK(ReadText(*fixture.Open("\\Device\\Harddisk0\\SystemAuxPartition\\online\\"
+                               "system.online.manifest.0D1C80138EC7534F")
+                      .file) == "som");
+  // XAM replaces the cached manifest when Live names another, as on a console.
+  REQUIRE(fixture.GetFileSystem().Open(
+      "\\Device\\Harddisk0\\SystemAuxPartition\\online\\new.tmp",
+      {.disposition = Disposition::kCreate, .access = Access::kWriteAccess}));
+  CHECK(std::filesystem::exists(sap_root / "online" / "new.tmp"));
+
+  auto missing = fixture.GetFileSystem().ConfigureStandardMounts(
+      game_root, {}, MountFlags::kNone, {}, fixture.GetTemp() / "no-sap");
+  REQUIRE_FALSE(missing);
+  CHECK(CodeOf(missing.error()) == FileSystemError::kNotFound);
+}
+
 REX_TEST_CASE("the game partition is read only", "[filesystem][mounts]") {
   Fixture fixture;
   std::filesystem::create_directories(fixture.GetTemp() / "game");

@@ -45,6 +45,8 @@ class FileSystem final : public IFileSystem {
                                                      const std::filesystem::path& update_root,
                                                      MountFlags game_flags,
                                                      const std::filesystem::path& system_ext_root =
+                                                         {},
+                                                     const std::filesystem::path& system_aux_root =
                                                          {}) override;
   void Clear() override;
   [[nodiscard]] Result<Opened> Open(std::string_view path, const OpenOptions& options) override;

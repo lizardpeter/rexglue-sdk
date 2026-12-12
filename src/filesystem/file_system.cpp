@@ -29,6 +29,7 @@ constexpr std::string_view kGamePartition = "\\Device\\Harddisk0\\Partition1";
 constexpr std::string_view kUpdatePartition = "\\Device\\Harddisk0\\PartitionUpdate";
 constexpr std::string_view kHarddisk = "\\Device\\Harddisk0";
 constexpr std::string_view kSystemExtPartition = "\\Device\\Harddisk0\\SystemExtPartition";
+constexpr std::string_view kSystemAuxPartition = "\\Device\\Harddisk0\\SystemAuxPartition";
 constexpr size_t kMaxLinkDepth = 64;
 
 Access ExpandAccess(Access access) {
@@ -455,7 +456,8 @@ std::optional<std::string> FileSystem::TranslateLink(std::string_view path) cons
 Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& game_root,
                                                  const std::filesystem::path& update_root,
                                                  MountFlags game_flags,
-                                                 const std::filesystem::path& system_ext_root) {
+                                                 const std::filesystem::path& system_ext_root,
+                                                 const std::filesystem::path& system_aux_root) {
   std::lock_guard lock(mutex_);
   Clear();
   std::error_code ec;
@@ -497,6 +499,18 @@ Result<void> FileSystem::ConfigureStandardMounts(const std::filesystem::path& ga
     }
     REX_TRY_VOID(Mount({std::string(kSystemExtPartition), ProviderType::kHostDirectory,
                         system_ext_path, MountFlags::kWritable, {}}));
+  }
+  // The system auxiliary partition (XAM's \sap): XAM caches the system online manifest Live
+  // names in its online folder and reads it from there at each logon.
+  if (!system_aux_root.empty()) {
+    const std::filesystem::path system_aux_path = std::filesystem::absolute(system_aux_root, ec);
+    if (!std::filesystem::is_directory(system_aux_path, ec)) {
+      return Err(BuildError(FileSystemError::kNotFound,
+                            std::format("system_aux_root '{}' is not a folder",
+                                        string::PathToUTF8(system_aux_root))));
+    }
+    REX_TRY_VOID(Mount({std::string(kSystemAuxPartition), ProviderType::kHostDirectory,
+                        system_aux_path, MountFlags::kWritable, {}}));
   }
 
   return Mount({std::string(kHarddisk),
