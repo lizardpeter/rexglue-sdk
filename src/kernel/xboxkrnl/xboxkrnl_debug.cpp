@@ -101,6 +101,32 @@ void RtlRaiseException_entry(GuestPtrT<X_EXCEPTION_RECORD> record) {
 void KeBugCheckEx_entry(u32 code, u32 param1, u32 param2, u32 param3, u32 param4) {
   REXKRNL_ERROR("*** STOP: 0x{:08X} (0x{:08X}, 0x{:08X}, 0x{:08X}, 0x{:08X})", code, param1, param2,
                 param3, param4);
+  // The guest address that bugchecked, then the PowerPC back chain: at each frame r1 points to
+  // the previous frame, whose word at +8 holds that caller's saved link register. Logging these
+  // lets the recompiled function that faulted (for example a stack-cookie check, code 0xF7) be
+  // found from the module map.
+  if (auto* thread = KernelThread::GetCallingThread();
+      thread && thread->GetThreadState()) {
+    auto* ctx = thread->GetThreadState()->GetContext();
+    auto& memory = kernel::GetCurrent().GetGuestMemory();
+    REXKRNL_ERROR("*** STOP guest lr={:08X} r1={:08X}", static_cast<u32>(ctx->lr),
+                  static_cast<u32>(ctx->r1.u32));
+    auto be32 = [](std::span<const std::byte> b) {
+      return (u32{std::to_integer<u8>(b[0])} << 24) | (u32{std::to_integer<u8>(b[1])} << 16) |
+             (u32{std::to_integer<u8>(b[2])} << 8) | std::to_integer<u8>(b[3]);
+    };
+    u32 frame = static_cast<u32>(ctx->r1.u32);
+    for (int depth = 0; depth < 24 && frame >= 0x1000; ++depth) {
+      auto span = memory.GetReadOnlySpan(frame, 16);
+      if (!span) break;
+      const u32 back = be32(span.value());
+      auto lr_span = memory.GetReadOnlySpan(frame + 8, 4);
+      if (lr_span && be32(lr_span.value()))
+        REXKRNL_ERROR("*** STOP frame[{}] lr={:08X}", depth, be32(lr_span.value()));
+      if (back <= frame) break;  // the back chain only ever grows toward the stack base
+      frame = back;
+    }
+  }
   fflush(stdout);
   if (rex::platform::IsDebuggerAttached()) {
     rex::platform::Break();
