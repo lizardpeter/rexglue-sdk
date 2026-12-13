@@ -337,11 +337,68 @@ const char* ThreadRegistry::GetOrCreateFiberName(u32 address, const char* thread
   return ptr;
 }
 
+void ThreadRegistry::ParkMicroFiber(u32 block, const MicroFiber& fiber) {
+  std::lock_guard lock(fiber_mutex_);
+  micro_fibers_[block] = fiber;
+}
+
+std::optional<ThreadRegistry::MicroFiber> ThreadRegistry::TakeMicroFiber(u32 block) {
+  std::lock_guard lock(fiber_mutex_);
+  auto found = micro_fibers_.find(block);
+  if (found == micro_fibers_.end()) {
+    return std::nullopt;
+  }
+  MicroFiber fiber = found->second;
+  micro_fibers_.erase(found);
+  return fiber;
+}
+
+ThreadRegistry::MicroFiber ThreadRegistry::CreateMicroFiber(const ::PPCContext& from,
+                                                            void (*entry)(void*), void* arg,
+                                                            size_t host_stack) {
+  auto context = std::make_unique<::PPCContext>(from);
+  context->detour_frame = nullptr;  // the new host stack has no detour frames yet
+  context->last_indirect_target = 0;
+  MicroFiber fiber;
+  fiber.context = context.get();
+  fiber.host_fiber = rex::platform::Fiber::Create(host_stack, entry, arg);
+  if (fiber.host_fiber) {
+    std::lock_guard lock(fiber_mutex_);
+    micro_fiber_owned_.emplace(fiber.host_fiber, std::move(context));
+  } else {
+    fiber.context = nullptr;
+  }
+  return fiber;
+}
+
+void ThreadRegistry::DiscardMicroFiber(const MicroFiber& fiber) {
+  std::unique_ptr<::PPCContext> context;
+  {
+    std::lock_guard lock(fiber_mutex_);
+    auto owned = micro_fiber_owned_.find(fiber.host_fiber);
+    if (owned == micro_fiber_owned_.end()) {
+      return;  // a thread's own call stack: it is not ours to destroy
+    }
+    context = std::move(owned->second);
+    micro_fiber_owned_.erase(owned);
+  }
+  fiber.host_fiber->Destroy();
+}
+
 void ThreadRegistry::DestroyFibers() {
   decltype(fiber_map_) fibers;
+  decltype(micro_fiber_owned_) micro;
   {
     std::lock_guard lock(fiber_mutex_);
     fibers.swap(fiber_map_);
+    micro.swap(micro_fiber_owned_);
+    micro_fibers_.clear();
+  }
+  rex::platform::Fiber* const running = rex::platform::Fiber::GetCurrent();
+  for (auto& [host_fiber, context] : micro) {
+    if (host_fiber != running) {
+      host_fiber->Destroy();
+    }
   }
   for (auto& [guest_addr, info] : fibers) {
     if (info.host_fiber && !info.is_thread_fiber) {

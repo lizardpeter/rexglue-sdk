@@ -20,6 +20,8 @@
 
 #include <rex/platform/lock_order.h>
 #include <rex/kernel/thread_registry.h>
+#include <rex/platform/thread.h>
+#include <rex/ppc/context.h>
 
 #include "kernel/object_table.h"
 
@@ -80,6 +82,30 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   /** Destroys the host fibers no title deleted and frees their guest stacks and context blocks. */
   void DestroyFibers();
 
+  /** A suspended XAM micro fiber (XamSwitchToMicroFiber). Any thread may resume it. */
+  struct MicroFiber {
+    rex::platform::Fiber* host_fiber = nullptr;
+    ::PPCContext* context = nullptr; /**< The context its code runs with. */
+    u64 sp = 0;                      /**< The guest stack pointer it left with. */
+    u32 lr = 0;                      /**< The guest return address it left with. */
+  };
+
+  /** Records the suspended micro fiber of a guest micro fiber block. */
+  void ParkMicroFiber(u32 block, const MicroFiber& fiber);
+
+  /** Takes the suspended micro fiber of a block, if any. */
+  std::optional<MicroFiber> TakeMicroFiber(u32 block);
+
+  /**
+   * Creates the host fiber and context of a micro fiber that has not run; the registry owns
+   * both until DestroyFibers.
+   */
+  MicroFiber CreateMicroFiber(const ::PPCContext& from, void (*entry)(void*), void* arg,
+                              size_t host_stack);
+
+  /** Destroys a micro fiber CreateMicroFiber made whose block now holds another fiber. */
+  void DiscardMicroFiber(const MicroFiber& fiber);
+
   /** Returns a copy of the registered thread notifications, in registration order. */
   std::vector<u32> GetThreadNotifications();
 
@@ -95,6 +121,9 @@ class ThreadRegistry final : public IThreadRegistry, public IObjectWaiter {
   rex::platform::RankedMutex notify_mutex_{rex::platform::LockRank::kLeaf};
   std::vector<u32> thread_notifications_;
   std::unordered_map<u32, GuestFiber> fiber_map_;
+  std::unordered_map<u32, MicroFiber> micro_fibers_; /**< Suspended, by guest block. */
+  /** Every micro fiber CreateMicroFiber made, with the context it owns. */
+  std::unordered_map<rex::platform::Fiber*, std::unique_ptr<::PPCContext>> micro_fiber_owned_;
   std::mutex fiber_name_pool_mutex_;
   std::unordered_map<u32, std::unique_ptr<char[]>> fiber_name_pool_;
 };

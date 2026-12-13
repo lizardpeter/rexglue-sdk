@@ -37,6 +37,7 @@
 #include <rex/memory/endian.h>
 #include <rex/ppc/vmx.h>
 #include "kernel/title_state.h"
+#include "kernel/thread_registry.h"
 #include "kernel/kernel.h"
 
 namespace rex::kernel::shim {
@@ -424,15 +425,20 @@ void LoadMicroFiber(kernel::GuestAddressSpace* mem, PPCContext& ctx, u32 fiber) 
 
 struct MicroFiberStart {
   TitleRuntime* runtime;
+  ::PPCContext* context;
   u32 entry;
 };
+
+ThreadRegistry& Registry(TitleRuntime& runtime) {
+  return static_cast<ThreadRegistry&>(runtime.GetThreadRegistry());
+}
 
 /** A micro fiber's first run: the guest code its saved return address names. */
 void MicroFiberEntryPoint(void* raw_arg) {
   auto start = std::unique_ptr<MicroFiberStart>(static_cast<MicroFiberStart*>(raw_arg));
   auto* thread = KernelThread::GetCallingThread();
   auto* mem = StateOf(*start->runtime).GetAddressSpace();
-  PPCContext& ctx = *thread->GetThreadState()->GetContext();
+  PPCContext& ctx = *start->context;
   ctx.fpscr.SetCSR(ctx.fpscr.csr);
 #if !REX_PLATFORM_WIN32
   rex::platform::GetSEHThreadState().top = nullptr;
@@ -446,13 +452,15 @@ void MicroFiberEntryPoint(void* raw_arg) {
     entry(ctx, mem->GetVirtualMembase());
   } catch (const rex::ThreadStop& stop) {
     // The thread stops: unwind it from its own host stack.
+    thread = KernelThread::GetCallingThread();
     thread->RequestStop(stop.exit_code);
+    thread->GetThreadState()->SetContext(nullptr);
     if (thread->GetMainFiber()) {
       rex::platform::Fiber::SwitchTo(thread->GetMainFiber());
     }
     std::terminate();
   }
-  // A micro fiber's start routine switches away for good; it never returns.
+  // The start trampoline ends in KeBugCheck; a micro fiber never returns.
   REXKRNL_FATAL("XamSwitchToMicroFiber: the fiber started at {:#010x} returned", start->entry);
 }
 
@@ -464,13 +472,17 @@ void MicroFiberEntryPoint(void* raw_arg) {
  * (f14-f31, the FPSCR and v64-v127 too when the block's flags ask), loads the target's
  * (r3), stores the target in KTHREAD +0x164 and ends in KeSetCurrentStackPointers, which
  * continues at the target's saved LR on the target's stack. Recompiled code cannot jump into
- * another call stack, so each micro fiber runs on a host fiber: the running one is suspended
- * here, keyed by its block, and the target's is resumed (or, for a fiber that has not run,
- * started at its saved LR).
+ * another call stack, so each micro fiber runs on a host fiber with a context of its own: the
+ * running one is parked by its block and the target's is resumed, or started at its saved LR
+ * when it has not run. The CoroutineScheduler resumes coroutines from whichever thread runs its
+ * next cycle (MmDoubleMapMemory maps a coroutine's stack pages under that thread's stack), so
+ * the parked fibers belong to the runtime, and the resumed context takes the running thread's
+ * r13 and thread state, which the original leaves to the thread too.
  */
 REX_SHIM_FN_RAW(XamSwitchToMicroFiber) {
   auto* thread = KernelThread::GetCallingThread();
   TitleRuntime& runtime = thread->GetRuntime();
+  ThreadRegistry& registry = Registry(runtime);
   auto* mem = StateOf(runtime).GetAddressSpace();
   auto [kthread, pcr, thread_ctx, _mem] = GetGuestThreadPtrs(thread);
   const u32 kthread_address = static_cast<u32>(pcr->prcb_data.current_thread);
@@ -484,48 +496,55 @@ REX_SHIM_FN_RAW(XamSwitchToMicroFiber) {
   }
 
   SaveMicroFiber(mem, ctx, current);
-  auto& contexts = thread->GetMicroFiberContexts();
-  rex::platform::Fiber* const running = rex::platform::Fiber::GetCurrent();
-  contexts[current] = {running, ctx.r1.u64, static_cast<u32>(ctx.lr)};
+  registry.ParkMicroFiber(current, {rex::platform::Fiber::GetCurrent(), &ctx, ctx.r1.u64,
+                                    static_cast<u32>(ctx.lr)});
 
-  LoadMicroFiber(mem, ctx, target);
-  rex::memory::store_and_swap<u32>(GuestBytes(mem, kthread_address + kKThreadMicroFiber), target);
   const u64 target_sp = rex::memory::load_and_swap<u64>(GuestBytes(mem, target + kMicroFiberSp));
+  const u32 target_lr = LoadU32(mem, target + kMicroFiberLr);
+  ThreadRegistry::MicroFiber next;
+  if (auto parked = registry.TakeMicroFiber(target)) {
+    // A parked context resumes only where its fiber left; a block that now holds another
+    // start (its old fiber deleted and the block reused) starts afresh.
+    if (parked->sp == target_sp && parked->lr == target_lr) {
+      next = *parked;
+    } else {
+      registry.DiscardMicroFiber(*parked);
+    }
+  }
+  if (!next.host_fiber) {
+    auto start = std::make_unique<MicroFiberStart>(MicroFiberStart{&runtime, nullptr, target_lr});
+    next = registry.CreateMicroFiber(ctx, MicroFiberEntryPoint, start.get(), kMicroFiberHostStack);
+    if (!next.host_fiber) {
+      REXKRNL_FATAL("XamSwitchToMicroFiber: no host fiber for micro fiber {:#010x}", target);
+    }
+    start->context = next.context;
+    std::ignore = start.release();
+  }
+
+  PPCContext& to = *next.context;
+  // The thread's own registers stay with the thread.
+  to.r13 = ctx.r13;
+  to.thread_state = ctx.thread_state;
+  to.msr = ctx.msr;
+  to.r3 = ctx.r3;
+  LoadMicroFiber(mem, to, target);
+  rex::memory::store_and_swap<u32>(GuestBytes(mem, kthread_address + kKThreadMicroFiber), target);
   // KeSetCurrentStackPointers(sp, thread, +4, +0, +8), as the original calls it.
-  UpdateGuestStackPointers(kthread, pcr, &ctx, static_cast<u32>(target_sp),
+  UpdateGuestStackPointers(kthread, pcr, &to, static_cast<u32>(target_sp),
                            LoadU32(mem, target + kMicroFiberStackAllocBase),
                            LoadU32(mem, target + kMicroFiberStackBase),
                            LoadU32(mem, target + kMicroFiberStackLimit));
-
-  rex::platform::Fiber* resume = nullptr;
-  if (auto found = contexts.find(target); found != contexts.end()) {
-    // A suspended host context resumes only where its fiber left; a block that now holds
-    // another start (the old fiber deleted and its block reused) starts afresh.
-    if (found->second.sp == target_sp && found->second.lr == static_cast<u32>(ctx.lr)) {
-      resume = found->second.fiber;
-    } else if (found->second.fiber && found->second.fiber != thread->GetMainFiber()) {
-      found->second.fiber->Destroy();
-    }
-    contexts.erase(found);
-  }
-  if (!resume) {
-    auto start = std::make_unique<MicroFiberStart>(
-        MicroFiberStart{&runtime, static_cast<u32>(ctx.lr)});
-    resume = rex::platform::Fiber::Create(kMicroFiberHostStack, MicroFiberEntryPoint, start.get());
-    if (!resume) {
-      REXKRNL_FATAL("XamSwitchToMicroFiber: no host fiber for micro fiber {:#010x}", target);
-    }
-    std::ignore = start.release();
-  }
+  thread->GetThreadState()->SetContext(&to);
 
 #if !REX_PLATFORM_WIN32
   rex::platform::SEHScope* const scope = rex::platform::GetSEHThreadState().top;
 #endif
-  rex::platform::Fiber::SwitchTo(resume);
+  rex::platform::Fiber::SwitchTo(next.host_fiber);
 #if !REX_PLATFORM_WIN32
   rex::platform::GetSEHThreadState().top = scope;
 #endif
-  // Resumed: the fiber that switched back loaded this fiber's registers.
+  // Resumed, perhaps on another thread: the switch that resumed this fiber loaded its registers
+  // and made its context the running one.
   ctx.fpscr.SetCSR(ctx.fpscr.csr);
   KernelThread::CheckStop();
 }

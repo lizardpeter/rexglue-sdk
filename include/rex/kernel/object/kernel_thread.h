@@ -21,7 +21,6 @@
 #include <mutex>
 #include <string>
 #include <string_view>
-#include <unordered_map>
 
 #include <rex/assert.h>
 #include <rex/kernel/types/status.h>
@@ -210,21 +209,6 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   void SetMainFiber(rex::platform::Fiber* fiber) { main_fiber_ = fiber; }
 
-  /**
-   * A host context an XAM micro fiber left suspended on this thread (XamSwitchToMicroFiber).
-   * Resuming it continues that fiber's own host call stack.
-   */
-  struct MicroFiberContext {
-    rex::platform::Fiber* fiber = nullptr;
-    u64 sp = 0; /**< The guest stack pointer the fiber left with. */
-    u32 lr = 0; /**< The guest return address the fiber left with. */
-  };
-
-  /** Suspended XAM micro fiber contexts, by guest micro fiber block address. */
-  std::unordered_map<u32, MicroFiberContext>& GetMicroFiberContexts() {
-    return micro_fiber_contexts_;
-  }
-
   /** Disables APC delivery by 1 level. */
   void EnterCriticalRegion();
 
@@ -356,10 +340,6 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   std::unique_ptr<rex::platform::Thread> thread_ = nullptr;
   rex::platform::Fiber* main_fiber_ = nullptr;
-  std::unordered_map<u32, MicroFiberContext> micro_fiber_contexts_;
-
-  /** Destroys the suspended micro fiber host contexts that are not running. */
-  void DestroyMicroFiberContexts();
 
  private:
   friend class ThreadRegistry;

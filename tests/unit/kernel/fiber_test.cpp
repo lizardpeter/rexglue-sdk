@@ -17,6 +17,8 @@
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/heap.h>
+#include <rex/kernel/object/kernel_thread.h>
+#include <rex/kernel/thread_state.h>
 #include <rex/kernel/types/thread.h>
 #include <rex/memory/endian.h>
 
@@ -193,6 +195,8 @@ std::atomic<int> g_micro_runs{0};
 std::atomic<u64> g_micro_r14{0};
 std::atomic<u64> g_micro_r1{0};
 std::atomic<u32> g_micro_current{0};
+std::atomic<bool> g_micro_own_context{false};
+PPCContext* g_main_context = nullptr;
 
 void MicroFiberBody(PPCContext& ctx, u8* base) {
   Caller c(ctx, base, rex::kernel::GetCurrent());
@@ -200,6 +204,9 @@ void MicroFiberBody(PPCContext& ctx, u8* base) {
   g_micro_r14 = ctx.r14.u64;
   g_micro_r1 = ctx.r1.u64;
   g_micro_current = c.Load32(c.Load32(ctx.r13.u32 + 0x100) + 0x164);
+  // The fiber runs with a context of its own, and the thread runs that context.
+  g_micro_own_context = &ctx != g_main_context &&
+                        rex::kernel::KernelThread::GetCallingThread()->GetThreadState()->GetContext() == &ctx;
   for (int round = 0; round < 2; ++round) {
     Fill(ctx, 0xBAD, -1.0, 0xEE);
     ctx.lr = 0x8200BEEF;
@@ -251,6 +258,7 @@ REX_TEST_CASE("micro fibers: XamSwitchToMicroFiber starts, leaves and resumes a 
     c.Store32(kthread + 0x164, boot);
 
     const u64 sp = ctx.r1.u64;
+    g_main_context = &ctx;
     Fill(ctx, 0x1234, 3.25, 0x5A);
     ctx.SetCR(0x89ABCDEF);
     ctx.lr = 0x82001234;
@@ -261,6 +269,8 @@ REX_TEST_CASE("micro fibers: XamSwitchToMicroFiber starts, leaves and resumes a 
     CHECK(g_micro_r14 == 0x7777);
     CHECK(g_micro_r1 == fiber_stack + 0x3F00);
     CHECK(g_micro_current == fiber);
+    CHECK(g_micro_own_context);
+    CHECK(rex::kernel::KernelThread::GetCallingThread()->GetThreadState()->GetContext() == &ctx);
     CHECK(c.Load32(kthread + 0x164) == boot);
     CHECK(ctx.r1.u64 == sp);
     for (const auto reg : kGPRs) {

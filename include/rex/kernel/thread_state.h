@@ -63,6 +63,12 @@ class REX_KERNEL_API ThreadState {
   void ClearStop() { stop_requested_.store(false, std::memory_order_release); }
   ::PPCContext* GetContext() const { return context_; }
 
+  /**
+   * Makes context the one the thread runs: a micro fiber's code keeps its own context wherever
+   * it runs (XamSwitchToMicroFiber).
+   */
+  void SetContext(::PPCContext* context) { context_ = context ? context : &context_storage_; }
+
   u32 GetThreadID() const { return thread_id_; }
 
   /** Returns the runtime the thread belongs to, null for a state built without one. */
