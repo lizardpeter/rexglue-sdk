@@ -66,6 +66,7 @@ add_executable(
   kernel/threads_test.cpp
   kernel/files_test.cpp
   kernel/memory_test.cpp
+  kernel/ldi_stream_test.cpp
   kernel/net_test.cpp
   kernel/crypt_bignum_test.cpp
   kernel/crypt_measured_test.cpp

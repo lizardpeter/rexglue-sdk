@@ -41,7 +41,7 @@ foreach (kernel_target rexkernel-objects rexkernel)
   target_link_libraries(
     ${kernel_target}
     PUBLIC rexbase rexppc simde
-    PRIVATE tomlplusplus excrypt xxHash::xxhash tlsf libavcodec libavutil
+    PRIVATE tomlplusplus excrypt xxHash::xxhash tlsf libavcodec libavutil mspack
   )
 
   if (REXGLUE_ENABLE_TRACY)
@@ -131,6 +131,8 @@ set(REXKERNEL_SOURCES
     xboxkrnl/xboxkrnl_stub.cpp
     xboxkrnl/xboxkrnl_module.cpp
     xboxkrnl/xboxkrnl_xex.cpp
+    xboxkrnl/xboxkrnl_ldi.cpp
+    xboxkrnl/ldi_stream.cpp
     xboxkrnl/xboxkrnl_ob.cpp
     xboxkrnl/xboxkrnl_rtl.cpp
     xboxkrnl/xboxkrnl_strings.cpp
