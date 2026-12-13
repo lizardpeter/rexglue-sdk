@@ -750,6 +750,16 @@ class REX_KERNEL_API GuestAddressSpace : public ISystemHeap {
   BaseHeap* LookupHeapByType(bool physical, u32 page_size);
 
   /**
+   * MmDoubleMapMemory: makes the page_count 4 KiB pages at source reachable at target as well,
+   * read-write. Returns false when the addresses are not page aligned or mapped, or when the
+   * host cannot alias pages.
+   */
+  bool DoubleMapPages(u32 target, u32 source, u32 page_count);
+
+  /** MmUnmapMemory: returns the pages at target to their own bytes and protection. */
+  bool UnmapDoubleMappedPages(u32 target, u32 page_count);
+
+  /**
    * @param unreserved_pages Receives the unreserved page count.
    * @param reserved_pages Receives the reserved page count.
    * @param used_pages Receives the used page count.

@@ -416,3 +416,53 @@ REX_TEST_CASE("The offset is added in code exactly on hosts with pages above 4 K
         (rex::memory::GetPageSize() > 0x1000 ? 0x1000u : 0u));
   CHECK(rex::memory::detail::PhysicalHostOffset(0xDFFFFFFFu) == 0u);
 }
+
+REX_TEST_CASE("DoubleMapPages makes a source page reachable at the target until unmapped",
+              "[kernel]") {
+  rex::test::KernelFixture fixture;
+  rex::kernel::GuestAddressSpace& memory = *StateOf(fixture.GetRuntime()).GetAddressSpace();
+  if (rex::memory::GetPageSize() != 4096) {
+    SKIP("the host cannot alias 4 KiB pages");
+  }
+  const u32 rw = rex::kernel::kMemoryProtectRead | rex::kernel::kMemoryProtectWrite;
+  const u32 commit = rex::kernel::kMemoryAllocationReserve | rex::kernel::kMemoryAllocationCommit;
+  rex::kernel::BaseHeap* low = memory.LookupHeap(0x10000000);
+  rex::kernel::BaseHeap* high = memory.LookupHeap(0x40000000);
+  REQUIRE(low != nullptr);
+  REQUIRE(high != nullptr);
+  u32 window = 0;
+  u32 stack = 0;
+  REQUIRE(low->Alloc(0x2000, 4096, commit, rw, false, &window));
+  REQUIRE(high->Alloc(0x2000, 4096, commit, rw, false, &stack));
+  u8* window_host = memory.TranslateVirtual(window);
+  u8* stack_host = memory.TranslateVirtual(stack);
+  window_host[0] = 0x11;
+  window_host[0x1000] = 0x22;
+  stack_host[0] = 0x33;
+  stack_host[0x1000] = 0x44;
+
+  // Through RemapFileView on POSIX; Windows has no partial view replacement yet.
+  const bool aliased = memory.DoubleMapPages(window, stack, 2);
+#if REX_PLATFORM_WIN32
+  CHECK_FALSE(aliased);
+#else
+  REQUIRE(aliased);
+  CHECK(window_host[0] == 0x33);
+  CHECK(window_host[0x1000] == 0x44);
+  window_host[8] = 0x55;  // a write through the window lands in the source
+  CHECK(stack_host[8] == 0x55);
+  stack_host[9] = 0x66;
+  CHECK(window_host[9] == 0x66);
+
+  REQUIRE(memory.UnmapDoubleMappedPages(window, 2));
+  CHECK(window_host[0] == 0x11);
+  CHECK(window_host[0x1000] == 0x22);
+  CHECK(window_host[8] != 0x55);
+  CHECK(stack_host[8] == 0x55);
+  CHECK(low->QueryRangeAccess(window, window + 0x1FFF) == rex::memory::PageAccess::kReadWrite);
+#endif
+  CHECK_FALSE(memory.DoubleMapPages(window + 1, stack, 1));
+  CHECK_FALSE(memory.DoubleMapPages(window, stack, 0));
+  CHECK(low->Release(window));
+  CHECK(high->Release(stack));
+}

@@ -454,5 +454,18 @@ bool UnmapFileView([[maybe_unused]] FileMappingHandle handle, void* base_address
   return munmap(base_address, length) == 0;
 }
 
+bool RemapFileView(FileMappingHandle handle, void* address, size_t length, PageAccess access,
+                   size_t file_offset) {
+  const size_t page = GetPageSize();
+  if (!address || !length || reinterpret_cast<uintptr_t>(address) % page ||
+      file_offset % page || length % page) {
+    return false;
+  }
+  // MAP_FIXED replaces just these pages of the view in one step.
+  void* result = mmap(address, length, ToPosixProtectFlags(access), MAP_SHARED | MAP_FIXED,
+                      handle, static_cast<off_t>(file_offset));
+  return result == address;
+}
+
 }  // namespace memory
 }  // namespace rex

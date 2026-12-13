@@ -842,6 +842,33 @@ u32 MmIsAddressValid_entry(u32 address) {
   return heap->QueryRangeAccess(address, address) != rex::memory::PageAccess::kNoAccess;
 }
 
+// MmDoubleMapMemory (2015 kernel 800A5E50): maps each of page_count pages from source over
+// the pages from target (MiDoubleMapPage), so the bytes are reachable at both. The checked
+// kernel asserts page-aligned addresses and a nonzero count (and its own address ranges, which
+// the hosted address space does not share). XAM's SwitchToMicroFiber runs each coroutine on its own stack pages mapped into the
+// fiber's stack window this way. A request the host cannot alias stops the title (no aliasing on Windows yet).
+void MmDoubleMapMemory_entry(u32 target, u32 source, u32 page_count, [[maybe_unused]] u32 flags) {
+  if (!page_count || target % 0x1000 || source % 0x1000) {
+    REXSYS_FATAL("MmDoubleMapMemory: invalid request target={:08X} source={:08X} pages={}",
+                 target, source, page_count);
+  }
+  if (!kernel::GetCurrentState().GetAddressSpace()->DoubleMapPages(target, source, page_count)) {
+    REXSYS_FATAL("MmDoubleMapMemory: target={:08X} source={:08X} pages={} cannot be aliased",
+                target, source, page_count);
+  }
+}
+
+// MmUnmapMemory (800A5F28, MiUnmapPages): takes the double-mapped pages away from target again.
+void MmUnmapMemory_entry(u32 target, u32 page_count) {
+  if (!page_count) {
+    return;
+  }
+  if (!kernel::GetCurrentState().GetAddressSpace()->UnmapDoubleMappedPages(target, page_count)) {
+    REXSYS_FATAL("MmUnmapMemory: target={:08X} pages={} cannot be restored", target,
+                page_count);
+  }
+}
+
 u32 NtAllocateEncryptedMemory_entry([[maybe_unused]] u32 unk, u32 region_size,
                                     MappedU32 base_addr_ptr) {
   if (!region_size) {
@@ -916,8 +943,8 @@ REX_EXPORT(__imp__MmDeleteKernelStack, rex::kernel::xboxkrnl::MmDeleteKernelStac
 
 REX_EXPORT(__imp__ExAllocatePoolWithTag, rex::kernel::xboxkrnl::ExAllocatePoolWithTag_entry)
 REX_EXPORT_STUB(__imp__ExQueryPoolBlockSize);
-REX_EXPORT_STUB(__imp__MmDoubleMapMemory);
-REX_EXPORT_STUB(__imp__MmUnmapMemory);
+REX_EXPORT(__imp__MmDoubleMapMemory, rex::kernel::xboxkrnl::MmDoubleMapMemory_entry)
+REX_EXPORT(__imp__MmUnmapMemory, rex::kernel::xboxkrnl::MmUnmapMemory_entry)
 REX_EXPORT(__imp__MmIsAddressValid, rex::kernel::xboxkrnl::MmIsAddressValid_entry)
 REX_EXPORT_STUB(__imp__MmLockAndMapSegmentArray);
 REX_EXPORT_STUB(__imp__MmLockUnlockBufferPages);

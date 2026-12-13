@@ -466,6 +466,73 @@ void GuestAddressSpace::UnmapViews() {
   }
 }
 
+namespace {
+
+constexpr u32 kDoubleMapPageSize = 0x1000;
+
+/**
+ * The mapping's offset of the bytes at a host address the views cover (given relative to the
+ * mapping base), when length bytes from there lie in one view.
+ */
+bool ViewFileOffset(u64 host_relative, u64 length, u64& offset) {
+  for (const auto& range : kViewRanges) {
+    if (host_relative >= range.virtual_address_start &&
+        host_relative <= range.virtual_address_end) {
+      if (!length || host_relative + length - 1 > range.virtual_address_end) {
+        return false;
+      }
+      offset = range.target_address + (host_relative - range.virtual_address_start);
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+bool GuestAddressSpace::DoubleMapPages(u32 target, u32 source, u32 page_count) {
+  const u64 length = static_cast<u64>(page_count) * kDoubleMapPageSize;
+  if (!page_count || target % kDoubleMapPageSize || source % kDoubleMapPageSize ||
+      system_page_size_ != kDoubleMapPageSize || !LookupHeap(target) || !LookupHeap(source)) {
+    return false;
+  }
+  u8* target_host = TranslateVirtual(target);
+  u64 target_offset = 0;
+  u64 source_offset = 0;
+  if (!ViewFileOffset(target_host - virtual_membase_, length, target_offset) ||
+      !ViewFileOffset(TranslateVirtual(source) - virtual_membase_, length, source_offset)) {
+    return false;
+  }
+  return rex::memory::RemapFileView(mapping_, target_host, static_cast<size_t>(length),
+                                    rex::memory::PageAccess::kReadWrite,
+                                    static_cast<size_t>(source_offset));
+}
+
+bool GuestAddressSpace::UnmapDoubleMappedPages(u32 target, u32 page_count) {
+  const u64 length = static_cast<u64>(page_count) * kDoubleMapPageSize;
+  BaseHeap* heap = LookupHeap(target);
+  if (!page_count || target % kDoubleMapPageSize || system_page_size_ != kDoubleMapPageSize ||
+      !heap) {
+    return false;
+  }
+  u8* target_host = TranslateVirtual(target);
+  u64 offset = 0;
+  if (!ViewFileOffset(target_host - virtual_membase_, length, offset)) {
+    return false;
+  }
+  for (u32 page = 0; page < page_count; ++page) {
+    const u32 address = target + page * kDoubleMapPageSize;
+    // The page's own bytes, with the access the heap records for it (none if only reserved).
+    if (!rex::memory::RemapFileView(
+            mapping_, target_host + page * kDoubleMapPageSize, kDoubleMapPageSize,
+            heap->QueryRangeAccess(address, address + kDoubleMapPageSize - 1),
+            static_cast<size_t>(offset + page * kDoubleMapPageSize))) {
+      return false;
+    }
+  }
+  return true;
+}
+
 const BaseHeap* GuestAddressSpace::LookupHeap(u32 address) const {
   if (address < 0x40000000) {
     return &heaps_.v00000000;

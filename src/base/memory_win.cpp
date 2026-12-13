@@ -300,5 +300,13 @@ bool UnmapFileView([[maybe_unused]] FileMappingHandle handle, void* base_address
   return UnmapViewOfFile(base_address) ? true : false;
 }
 
+bool RemapFileView([[maybe_unused]] FileMappingHandle handle, [[maybe_unused]] void* address,
+                   [[maybe_unused]] size_t length, [[maybe_unused]] PageAccess access,
+                   [[maybe_unused]] size_t file_offset) {
+  // The guest views each replace one placeholder whole; replacing some of their pages would
+  // need the view unmapped and its placeholder split around them, which is not done yet.
+  return false;
+}
+
 }  // namespace memory
 }  // namespace rex
