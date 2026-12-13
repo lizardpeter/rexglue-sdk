@@ -523,6 +523,17 @@ bool Build<PPC_INST_VAVGUH>(BuilderContext& ctx) {
 }
 
 template <>
+bool Build<PPC_INST_VAVGUW>(BuilderContext& ctx) {
+  ctx.Println(
+      "\tsimde_mm_store_si128((simde__m128i*){}.u32, "
+      "rex::ppc::simd::Average<u32>("
+      "simde_mm_load_si128((simde__m128i*){}.u32), "
+      "simde_mm_load_si128((simde__m128i*){}.u32)));",
+      ctx.V(ctx.insn.operands[0]), ctx.V(ctx.insn.operands[1]), ctx.V(ctx.insn.operands[2]));
+  return true;
+}
+
+template <>
 bool Build<PPC_INST_VAND>(BuilderContext& ctx) {
   ctx.EmitVecIntBinary("and_si128", "u8");
   return true;

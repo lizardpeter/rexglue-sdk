@@ -172,6 +172,7 @@ add_executable(
   ppc/pack_d3d_test.cpp
   ppc/pdata_test.cpp
   ppc/saturation_test.cpp
+  ppc/average_test.cpp
   ppc/arg_translator_test.cpp
   ppc/stack_test.cpp
   ppc/vector_tables_test.cpp

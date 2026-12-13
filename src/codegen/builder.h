@@ -731,6 +731,8 @@ template <>
 bool Build<PPC_INST_VAVGUB>(BuilderContext& ctx);
 template <>
 bool Build<PPC_INST_VAVGUH>(BuilderContext& ctx);
+template <>
+bool Build<PPC_INST_VAVGUW>(BuilderContext& ctx);
 
 template <>
 bool Build<PPC_INST_VAND>(BuilderContext& ctx);
