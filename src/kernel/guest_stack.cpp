@@ -29,7 +29,11 @@ Result<GuestStack> AllocateGuestStack(GuestAddressSpace& memory, u32 size, u32 t
                                       bool title_memory) {
   BaseHeap* heap = memory.LookupHeap(KernelThread::kStackAddressRangeBegin);
   size = rex::RoundUpNonZero(size, 4096u);
-  tls_size = rex::RoundUp(tls_size, 16u);
+  // The TLS block takes whole 4 KiB pages above the stack base, so the base and the limit
+  // (base - size) are page aligned like the kernel's StackBase and StackLimit: XAM's micro
+  // fibers (BootstrapMicroFiber, SwitchToMicroFiber) double map the thread's stack pages from
+  // KTHREAD StackLimit with MmDoubleMapMemory, which takes page-aligned addresses.
+  tls_size = rex::RoundUp(tls_size, 4096u);
   const u32 committed_size = rex::RoundUpNonZero(size + tls_size, kGuestStackPageSize);
   const u32 alloc_size = committed_size + kGuestStackPageSize;
   u32 alloc_base = 0;

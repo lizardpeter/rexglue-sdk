@@ -55,3 +55,15 @@ REX_TEST_CASE("A fiber stack with thread storage lies inside the stack range", "
   CHECK(stack->base < rex::kernel::KernelThread::kStackAddressRangeEnd);
   rex::kernel::FreeGuestStack(memory, stack->alloc_base);
 }
+
+REX_TEST_CASE("A stack's base and limit are page aligned", "[kernel][stack]") {
+  auto& memory = rex::test::GetTestMemory();
+  // TLS that is not a page multiple must not move them off a page boundary.
+  auto stack = rex::kernel::AllocateGuestStack(memory, kStackSize, 0x90, true);
+  REQUIRE(stack);
+  CHECK(stack->limit % 0x1000 == 0);
+  CHECK(stack->base % 0x1000 == 0);
+  CHECK(stack->base - stack->limit == kStackSize);
+  CHECK(stack->limit >= stack->alloc_base + rex::kernel::kGuestStackPageSize);
+  rex::kernel::FreeGuestStack(memory, stack->alloc_base);
+}

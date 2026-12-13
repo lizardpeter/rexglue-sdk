@@ -32,9 +32,9 @@ inline constexpr u32 kDefaultGuestStackSize = 64 * 1024;
 struct GuestStack {
   /** First byte of the allocation, the guard page. */
   u32 alloc_base = 0;
-  /** Lowest usable stack address. */
+  /** Lowest usable stack address (page aligned). */
   u32 limit = 0;
-  /** Highest stack address, where the TLS block starts. */
+  /** Highest stack address, where the TLS block starts (page aligned). */
   u32 base = 0;
 };
 
