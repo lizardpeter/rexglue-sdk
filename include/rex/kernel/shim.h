@@ -65,7 +65,7 @@ inline constexpr std::array<GroupTraits, 7> kGroups = {{
     {Group::kThreading, "threading", false, "Fiber routines"},
 }};
 
-inline constexpr std::array<Entry, 69> kRegistry = {{
+inline constexpr std::array<Entry, 70> kRegistry = {{
     {"CreateFileA", Group::kFile, Flag::kNone, "Opens or creates a file"},
     {"ReadFile", Group::kFile, Flag::kNone, "Reads from an open file handle"},
     {"WriteFile", Group::kFile, Flag::kNone, "Writes to an open file handle"},
@@ -143,6 +143,8 @@ inline constexpr std::array<Entry, 69> kRegistry = {{
     {"CreateFiber", Group::kThreading, Flag::kNone, "Creates a fiber"},
     {"DeleteFiber", Group::kThreading, Flag::kNone, "Deletes a fiber"},
     {"SwitchToFiber", Group::kThreading, Flag::kNone, "Switches to another fiber"},
+    {"XamSwitchToMicroFiber", Group::kThreading, Flag::kNone,
+     "XAM's micro fiber context switch, which ends in KeSetCurrentStackPointers"},
 }};
 
 /**

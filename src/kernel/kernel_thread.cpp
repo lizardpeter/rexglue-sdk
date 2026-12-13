@@ -82,7 +82,18 @@ KernelThread::KernelThread(TitleRuntime& runtime, u32 stack_size, u32 creation_f
   host_fn_ = std::move(host_fn);
 }
 
+void KernelThread::DestroyMicroFiberContexts() {
+  rex::platform::Fiber* const running = rex::platform::Fiber::GetCurrent();
+  for (auto& [address, context] : micro_fiber_contexts_) {
+    if (context.fiber && context.fiber != main_fiber_ && context.fiber != running) {
+      context.fiber->Destroy();
+    }
+  }
+  micro_fiber_contexts_.clear();
+}
+
 KernelThread::~KernelThread() {
+  DestroyMicroFiberContexts();
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;
@@ -562,6 +573,7 @@ void KernelThread::Finish(int exit_code) {
   RundownAPCs();
   WriteExitState(static_cast<u32>(exit_code));
   FreeStack();
+  DestroyMicroFiberContexts();
   if (main_fiber_) {
     main_fiber_->Destroy();
     main_fiber_ = nullptr;

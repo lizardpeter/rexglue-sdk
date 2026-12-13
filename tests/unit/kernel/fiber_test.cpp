@@ -17,6 +17,8 @@
 #include <rex/kernel/function_dispatcher.h>
 #include <rex/kernel/thread_registry.h>
 #include <rex/kernel/heap.h>
+#include <rex/kernel/types/thread.h>
+#include <rex/memory/endian.h>
 
 #include "kernel_fixture.h"
 #include "kernel/guest_stack.h"
@@ -27,6 +29,7 @@ extern "C" void rexshim_ConvertFiberToThread(PPCContext& ctx, rex::u8* base);
 extern "C" void rexshim_CreateFiber(PPCContext& ctx, rex::u8* base);
 extern "C" void rexshim_DeleteFiber(PPCContext& ctx, rex::u8* base);
 extern "C" void rexshim_SwitchToFiber(PPCContext& ctx, rex::u8* base);
+extern "C" void rexshim_XamSwitchToMicroFiber(PPCContext& ctx, rex::u8* base);
 
 using rex::u32;
 using rex::u64;
@@ -178,4 +181,113 @@ REX_TEST_CASE("Teardown frees a fiber context in a physical heap without breakin
   }
   rex::platform::SetLockOrderHandler(previous);
   CHECK(g_violations == 0);
+}
+
+namespace {
+
+// XAM micro fiber blocks (17559 817F4A90): stack base +0, +4, limit +8, flags +0x20, LR +0x2C,
+// r1 +0x40, r14-r31 from +0xA8, CR +0x138; flags 0x12 also save f14-f31 and v64-v127.
+constexpr u32 kMicroBlockSize = 0xA40;
+u32 g_bootstrap_block = 0;
+std::atomic<int> g_micro_runs{0};
+std::atomic<u64> g_micro_r14{0};
+std::atomic<u64> g_micro_r1{0};
+std::atomic<u32> g_micro_current{0};
+
+void MicroFiberBody(PPCContext& ctx, u8* base) {
+  Caller c(ctx, base, rex::kernel::GetCurrent());
+  ++g_micro_runs;
+  g_micro_r14 = ctx.r14.u64;
+  g_micro_r1 = ctx.r1.u64;
+  g_micro_current = c.Load32(c.Load32(ctx.r13.u32 + 0x100) + 0x164);
+  for (int round = 0; round < 2; ++round) {
+    Fill(ctx, 0xBAD, -1.0, 0xEE);
+    ctx.lr = 0x8200BEEF;
+    ctx.r3.u64 = g_bootstrap_block;
+    rexshim_XamSwitchToMicroFiber(ctx, base);  // resumed here, not started again
+    g_micro_r14 = ctx.r14.u64;
+  }
+  // Leave the fiber suspended for good: the test ends with it parked.
+  ctx.r3.u64 = g_bootstrap_block;
+  rexshim_XamSwitchToMicroFiber(ctx, base);
+}
+
+}  // namespace
+
+REX_TEST_CASE("micro fibers: XamSwitchToMicroFiber starts, leaves and resumes a fiber",
+              "[kernel][fibers]") {
+  g_micro_runs = 0;
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    PPCContext& ctx = c.GetContext();
+    auto* memory = StateOf(c.GetRuntime()).GetAddressSpace();
+    u8* base = memory->GetVirtualMembase();
+    const u32 kthread = c.Load32(ctx.r13.u32 + 0x100);
+    const u32 stack_base = c.Load32(kthread + 0x5C);
+    const u32 stack_limit = c.Load32(kthread + 0x60);
+    const u32 stack_alloc_base = static_cast<u32>(
+        memory->TranslateVirtual<rex::kernel::X_KTHREAD*>(kthread)->stack_alloc_base);
+    const u32 boot = memory->SystemHeapAlloc(kMicroBlockSize);
+    const u32 fiber = memory->SystemHeapAlloc(kMicroBlockSize);
+    const u32 fiber_stack = memory->SystemHeapAlloc(0x4000);
+    REQUIRE(boot != 0);
+    REQUIRE(fiber != 0);
+    REQUIRE(fiber_stack != 0);
+    std::memset(memory->TranslateVirtual(boot), 0, kMicroBlockSize);
+    std::memset(memory->TranslateVirtual(fiber), 0, kMicroBlockSize);
+    g_bootstrap_block = boot;
+    for (const u32 block : {boot, fiber}) {
+      c.Store32(block + 0x00, stack_base);
+      c.Store32(block + 0x04, stack_alloc_base);
+      c.Store32(block + 0x08, stack_limit);
+      c.Store32(block + 0x20, 0x12);
+    }
+    const u32 body =
+        StateOf(c.GetRuntime()).GetFunctionDispatcher()->AllocateThunk(&MicroFiberBody, 0);
+    REQUIRE(body != 0);
+    c.Store32(fiber + 0x2C, body);
+    c.Store64(fiber + 0x40, fiber_stack + 0x3F00);
+    c.Store64(fiber + 0xA8, 0x7777);  // its r14
+    c.Store32(kthread + 0x164, boot);
+
+    const u64 sp = ctx.r1.u64;
+    Fill(ctx, 0x1234, 3.25, 0x5A);
+    ctx.SetCR(0x89ABCDEF);
+    ctx.lr = 0x82001234;
+    ctx.r3.u64 = fiber;
+    rexshim_XamSwitchToMicroFiber(ctx, base);
+
+    CHECK(g_micro_runs == 1);
+    CHECK(g_micro_r14 == 0x7777);
+    CHECK(g_micro_r1 == fiber_stack + 0x3F00);
+    CHECK(g_micro_current == fiber);
+    CHECK(c.Load32(kthread + 0x164) == boot);
+    CHECK(ctx.r1.u64 == sp);
+    for (const auto reg : kGPRs) {
+      CHECK((ctx.*reg).u64 == 0x1234);
+    }
+    for (const auto reg : kFPRs) {
+      CHECK((ctx.*reg).f64 == 3.25);
+    }
+    CHECK(ctx.v64.u64[0] == 0x5A5A5A5A5A5A5A5Aull);
+    CHECK(ctx.v127.u64[1] == 0x5A5A5A5A5A5A5A5Aull);
+    CHECK(ctx.GetCR() == 0x89ABCDEF);
+    CHECK(ctx.lr == 0x82001234);
+    CHECK(c.Load32(kthread + 0x5C) == stack_base);
+    CHECK(c.Load32(kthread + 0x60) == stack_limit);
+    // The fiber's registers as it left them.
+    CHECK(rex::memory::load_and_swap<u64>(memory->TranslateVirtual(fiber + 0xA8)) == 0xBAD);
+    CHECK(c.Load32(fiber + 0x2C) == 0x8200BEEF);
+
+    // Switching to it again resumes it where it left; it is not started a second time.
+    Fill(ctx, 0x4321, 1.5, 0x33);
+    ctx.lr = 0x82005678;
+    ctx.r3.u64 = fiber;
+    rexshim_XamSwitchToMicroFiber(ctx, base);
+    CHECK(g_micro_runs == 1);
+    CHECK(g_micro_r14 == 0xBAD);
+    CHECK(ctx.r14.u64 == 0x4321);
+    CHECK(ctx.lr == 0x82005678);
+    ctx.fpscr.StoreToHost(rex::ppc::kRoundNearest);
+  });
 }
