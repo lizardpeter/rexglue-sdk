@@ -54,9 +54,11 @@ struct VirtualNetworkConfig {
   u32 first_lease = MakeIpv4(10, 36, 0, 100);
   u32 service = MakeIpv4(10, 36, 0, 2);
   // Every Live host the dashboard contacts resolves to the service: the security gateway and
-  // config under *.xboxlive.com/*.xbox.com, and Windows Live ID under *.passport.com/*.live.com.
+  // config under *.xboxlive.com/*.xbox.com, Windows Live ID under *.passport.com/*.live.com,
+  // and the dashboard's Epix content images under *.xboxservices.com (cms-assets).
   std::vector<std::string> service_suffixes{"xboxlive.com", "xbox.com", "passport.com",
-                                            "passport-int.com", "live.com", "live-int.com"};
+                                            "passport-int.com", "live.com", "live-int.com",
+                                            "xboxservices.com"};
   std::string upstream_host = "127.0.0.1";
   i32 upstream_port_offset = 0;
   u32 lease_seconds = 86400;
