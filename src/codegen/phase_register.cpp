@@ -639,7 +639,7 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
       // Exact original profile module identity and callable XAM slots.
       const bool metro_profile_module_import=lib_name=="xam" && ((binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==274432u && binary.GetEntryPoint()==0x901054E0u) || (binary.GetBaseAddress()==0x916D0000u && binary.GetImageSize()==94208u && binary.GetEntryPoint()==0x916D7230u) || (binary.GetBaseAddress()==0x917D0000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x917DFBA8u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==319488u && binary.GetEntryPoint()==0x9011C6C0u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==114688u && binary.GetEntryPoint()==0x901094A8u));
       // Exact system extended partition module identity and callable XAM slots.
-      const bool metro_partition_module_import=lib_name=="xam" && ((binary.GetBaseAddress()==0x91240000u && binary.GetImageSize()==323584u && binary.GetEntryPoint()==0x91246D88u) || (binary.GetBaseAddress()==0x9E510000u && binary.GetImageSize()==3424256u && binary.GetEntryPoint()==0x9E78D458u) || (binary.GetBaseAddress()==0x9A9E0000u && binary.GetImageSize()==1716224u && binary.GetEntryPoint()==0x9AB26CC8u) || (binary.GetBaseAddress()==0x9C780000u && binary.GetImageSize()==561152u && binary.GetEntryPoint()==0x9C7833A0u) || (binary.GetBaseAddress()==0x9AD00000u && binary.GetImageSize()==724992u && binary.GetEntryPoint()==0x9AD123A0u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==712704u && binary.GetEntryPoint()==0x90116168u));
+      const bool metro_partition_module_import=lib_name=="xam" && ((binary.GetBaseAddress()==0x91240000u && binary.GetImageSize()==323584u && binary.GetEntryPoint()==0x91246D88u) || (binary.GetBaseAddress()==0x9E510000u && binary.GetImageSize()==3424256u && binary.GetEntryPoint()==0x9E78D458u) || (binary.GetBaseAddress()==0x9A9E0000u && binary.GetImageSize()==1716224u && binary.GetEntryPoint()==0x9AB26CC8u) || (binary.GetBaseAddress()==0x9C780000u && binary.GetImageSize()==561152u && binary.GetEntryPoint()==0x9C7833A0u) || (binary.GetBaseAddress()==0x9AD00000u && binary.GetImageSize()==724992u && binary.GetEntryPoint()==0x9AD123A0u) || (binary.GetBaseAddress()==0x90100000u && binary.GetImageSize()==712704u && binary.GetEntryPoint()==0x90116168u) || (binary.GetBaseAddress()==0x9ED30000u && binary.GetImageSize()==241664u && binary.GetEntryPoint()==0x9ED3EEA8u) || (binary.GetBaseAddress()==0x9B030000u && binary.GetImageSize()==253952u && binary.GetEntryPoint()==0x9B036000u) || (binary.GetBaseAddress()==0x9AF00000u && binary.GetImageSize()==888832u && binary.GetEntryPoint()==0x9AF086B0u));
       // Explicit original dashboard-to-XAM forwarding. Both ordinal and
       // thunk address are checked against the independently joined inventory.
       const bool metro_retail_function_import =
@@ -2642,6 +2642,135 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
               case 0x901604D8u: return ordinal==0x0035u;
               case 0x901604E8u: return ordinal==0x04D4u;
               case 0x901605D8u: return ordinal==0x0659u;
+              default: return false;
+            }
+          }
+          // luaext.xex
+          if (binary.GetBaseAddress()==0x9ED30000u && binary.GetImageSize()==241664u && binary.GetEntryPoint()==0x9ED3EEA8u) {
+            switch (sym.address) {
+              case 0x9ED543C0u: return ordinal==0x01CBu;
+              case 0x9ED543D0u: return ordinal==0x04B2u;
+              case 0x9ED543E0u: return ordinal==0x02E8u;
+              case 0x9ED545E0u: return ordinal==0x01F4u;
+              case 0x9ED545F0u: return ordinal==0x01F7u;
+              case 0x9ED54600u: return ordinal==0x01EBu;
+              default: return false;
+            }
+          }
+          // Dash.Search.lex
+          if (binary.GetBaseAddress()==0x9B030000u && binary.GetImageSize()==253952u && binary.GetEntryPoint()==0x9B036000u) {
+            switch (sym.address) {
+              case 0x9B04D8C8u: return ordinal==0x0210u;
+              case 0x9B04DA98u: return ordinal==0x0B4Au;
+              case 0x9B04DAA8u: return ordinal==0x01F4u;
+              case 0x9B04DAB8u: return ordinal==0x01F7u;
+              case 0x9B04DAC8u: return ordinal==0x01EBu;
+              default: return false;
+            }
+          }
+          // Dash.Social.lex
+          if (binary.GetBaseAddress()==0x9AF00000u && binary.GetImageSize()==888832u && binary.GetEntryPoint()==0x9AF086B0u) {
+            switch (sym.address) {
+              case 0x9AF27DA4u: return ordinal==0x02D5u;
+              case 0x9AF27DB4u: return ordinal==0x0474u;
+              case 0x9AF27DC4u: return ordinal==0x02C0u;
+              case 0x9AF27DD4u: return ordinal==0x02CFu;
+              case 0x9AF27DE4u: return ordinal==0x02CCu;
+              case 0x9AF27DF4u: return ordinal==0x04AFu;
+              case 0x9AF27E04u: return ordinal==0x047Cu;
+              case 0x9AF27E14u: return ordinal==0x0305u;
+              case 0x9AF27E24u: return ordinal==0x02CEu;
+              case 0x9AF27E34u: return ordinal==0x04D3u;
+              case 0x9AF27E44u: return ordinal==0x06A5u;
+              case 0x9AF27E54u: return ordinal==0x02BEu;
+              case 0x9AF27E64u: return ordinal==0x020Au;
+              case 0x9AF27E74u: return ordinal==0x0211u;
+              case 0x9AF27F74u: return ordinal==0x0624u;
+              case 0x9AF27F84u: return ordinal==0x02D0u;
+              case 0x9AF27F94u: return ordinal==0x07DBu;
+              case 0x9AF27FA4u: return ordinal==0x0B1Bu;
+              case 0x9AF27FB4u: return ordinal==0x0B03u;
+              case 0x9AF27FC4u: return ordinal==0x0AFDu;
+              case 0x9AF27FD4u: return ordinal==0x0306u;
+              case 0x9AF27FE4u: return ordinal==0x0301u;
+              case 0x9AF27FF4u: return ordinal==0x0B18u;
+              case 0x9AF28004u: return ordinal==0x0B15u;
+              case 0x9AF28014u: return ordinal==0x031Bu;
+              case 0x9AF28464u: return ordinal==0x01F8u;
+              case 0x9AF28474u: return ordinal==0x0291u;
+              case 0x9AF28484u: return ordinal==0x028Bu;
+              case 0x9AF28494u: return ordinal==0x0210u;
+              case 0x9AF284A4u: return ordinal==0x022Au;
+              case 0x9AF284B4u: return ordinal==0x01F4u;
+              case 0x9AF284C4u: return ordinal==0x01F7u;
+              case 0x9AF284D4u: return ordinal==0x01ECu;
+              case 0x9AF284E4u: return ordinal==0x01EAu;
+              case 0x9AF284F4u: return ordinal==0x02B6u;
+              case 0x9AF28504u: return ordinal==0x013Cu;
+              case 0x9AF28514u: return ordinal==0x0212u;
+              case 0x9AF28524u: return ordinal==0x021Bu;
+              case 0x9AF28534u: return ordinal==0x0216u;
+              case 0x9AF28544u: return ordinal==0x021Cu;
+              case 0x9AF28554u: return ordinal==0x0208u;
+              case 0x9AF28564u: return ordinal==0x020Bu;
+              case 0x9AF28574u: return ordinal==0x0219u;
+              case 0x9AF28584u: return ordinal==0x021Au;
+              case 0x9AF28594u: return ordinal==0x04F7u;
+              case 0x9AF285A4u: return ordinal==0x04F8u;
+              case 0x9AF285B4u: return ordinal==0x0220u;
+              case 0x9AF285C4u: return ordinal==0x01FBu;
+              case 0x9AF285D4u: return ordinal==0x01F5u;
+              case 0x9AF285E4u: return ordinal==0x01CFu;
+              case 0x9AF285F4u: return ordinal==0x02C5u;
+              case 0x9AF28604u: return ordinal==0x046Eu;
+              case 0x9AF28614u: return ordinal==0x0250u;
+              case 0x9AF28624u: return ordinal==0x025Du;
+              case 0x9AF28634u: return ordinal==0x025Au;
+              case 0x9AF28644u: return ordinal==0x0269u;
+              case 0x9AF28654u: return ordinal==0x04A5u;
+              case 0x9AF28944u: return ordinal==0x0492u;
+              case 0x9AF28954u: return ordinal==0x020Cu;
+              case 0x9AF28964u: return ordinal==0x020Du;
+              case 0x9AF28974u: return ordinal==0x022Cu;
+              case 0x9AF28984u: return ordinal==0x03C3u;
+              case 0x9AF28994u: return ordinal==0x0B48u;
+              case 0x9AF289A4u: return ordinal==0x04F0u;
+              case 0x9AF289B4u: return ordinal==0x0221u;
+              case 0x9AF289C4u: return ordinal==0x0256u;
+              case 0x9AF289D4u: return ordinal==0x0215u;
+              case 0x9AF289E4u: return ordinal==0x0214u;
+              case 0x9AF289F4u: return ordinal==0x0224u;
+              case 0x9AF28A04u: return ordinal==0x061Du;
+              case 0x9AF28A14u: return ordinal==0x061Eu;
+              case 0x9AF28A24u: return ordinal==0x061Fu;
+              case 0x9AF28A34u: return ordinal==0x070Bu;
+              case 0x9AF28A44u: return ordinal==0x070Fu;
+              case 0x9AF28A54u: return ordinal==0x0710u;
+              case 0x9AF28A64u: return ordinal==0x0711u;
+              case 0x9AF28A74u: return ordinal==0x0223u;
+              case 0x9AF28A84u: return ordinal==0x0255u;
+              case 0x9AF28A94u: return ordinal==0x02E4u;
+              case 0x9AF28AA4u: return ordinal==0x01E8u;
+              case 0x9AF28AB4u: return ordinal==0x0B39u;
+              case 0x9AF28AC4u: return ordinal==0x01BFu;
+              case 0x9AF28AD4u: return ordinal==0x0B38u;
+              case 0x9AF28AE4u: return ordinal==0x01E5u;
+              case 0x9AF28AF4u: return ordinal==0x070Du;
+              case 0x9AF28B04u: return ordinal==0x0B0Fu;
+              case 0x9AF28B14u: return ordinal==0x0B07u;
+              case 0x9AF28B24u: return ordinal==0x0B14u;
+              case 0x9AF28B34u: return ordinal==0x0B1Cu;
+              case 0x9AF28B44u: return ordinal==0x0278u;
+              case 0x9AF28B54u: return ordinal==0x0276u;
+              case 0x9AF28B64u: return ordinal==0x0640u;
+              case 0x9AF28B74u: return ordinal==0x0585u;
+              case 0x9AF28B84u: return ordinal==0x050Du;
+              case 0x9AF28B94u: return ordinal==0x04ACu;
+              case 0x9AF28ED4u: return ordinal==0x0001u;
+              case 0x9AF28EE4u: return ordinal==0x0282u;
+              case 0x9AF28EF4u: return ordinal==0x0002u;
+              case 0x9AF28F04u: return ordinal==0x0135u;
+              case 0x9AF28F14u: return ordinal==0x0136u;
               default: return false;
             }
           }
