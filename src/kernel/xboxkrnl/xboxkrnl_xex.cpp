@@ -137,6 +137,7 @@ u32 XexLoadImage_entry(MappedString module_name, [[maybe_unused]] u32 module_fla
   }
 
   *hmodule_ptr = hmodule;
+  REXKRNL_INFO("XexLoadImage {} -> {:08X} module {:08X}", module_name.GetValue(), result, hmodule);
 
   return result;
 }
