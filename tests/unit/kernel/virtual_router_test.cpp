@@ -16,6 +16,7 @@
 #include <cstring>
 #include <deque>
 #include <mutex>
+#include <optional>
 #include <thread>
 #include <vector>
 
@@ -421,5 +422,107 @@ TEST_CASE("router carries TCP to the upstream host", "[kernel][net]") {
   segment(0x11, 1001 + static_cast<u32>(request.size()), next + 1);
   server.join();
   CHECK(std::string(request_seen.begin(), request_seen.end()) == request);
+}
+TEST_CASE("router keeps TCP within the guest window and retransmits", "[kernel][net]") {
+  // A service answer larger than the guest's receive window: the router may only send what the
+  // guest can take, and resends what the guest never acknowledged.
+  auto listener = platform::Socket::Create(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+  REQUIRE(listener.IsValid());
+  sockaddr_in bound{};
+  bound.sin_family = AF_INET;
+  bound.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+  REQUIRE(listener.Bind(reinterpret_cast<sockaddr*>(&bound), sizeof(bound)) == 0);
+  i32 length = sizeof(bound);
+  REQUIRE(listener.GetLocalName(reinterpret_cast<sockaddr*>(&bound), &length) == 0);
+  REQUIRE(listener.Listen(1) == 0);
+  const u16 real_port = ntohs(bound.sin_port);
+  std::string body(40000, '\0');
+  for (size_t i = 0; i < body.size(); ++i) body[i] = static_cast<char>('a' + i % 26);
+  std::thread server([&] {
+    sockaddr_in peer{};
+    socklen_t peer_length = sizeof(peer);
+    const auto accepted = ::accept(static_cast<int>(listener.GetHandle()),
+                                   reinterpret_cast<sockaddr*>(&peer), &peer_length);
+    if (accepted < 0) return;
+    ::send(accepted, body.data(), body.size(), 0);
+    ::shutdown(accepted, SHUT_WR);
+    std::vector<u8> buffer(64);
+    ::recv(accepted, reinterpret_cast<char*>(buffer.data()), buffer.size(), 0);
+    ::close(accepted);
+  });
+
+  Collector out;
+  VirtualNetworkConfig config;
+  config.upstream_port_offset = i32{real_port} - 80;
+  VirtualRouter router(config, [&](std::vector<u8> f) { out.Push(std::move(f)); });
+  const u32 guest = config.first_lease;
+  constexpr u16 kWindow = 8192;
+  auto segment = [&](u8 flags, u32 seq, u32 ack) {
+    std::vector<u8> s;
+    Put16(s, 40001);
+    Put16(s, 80);
+    Put32(s, seq);
+    Put32(s, ack);
+    s.push_back(5 << 4);
+    s.push_back(flags);
+    Put16(s, kWindow);
+    Put16(s, 0);
+    Put16(s, 0);
+    router.Transmit(Ethernet(config.router_mac, 0x0800, Ipv4(6, guest, config.service, s)));
+  };
+  constexpr size_t kTcp = 14 + 20;
+  struct Piece {
+    u32 seq;
+    std::string data;
+    bool fin;
+  };
+  auto take = [&](std::chrono::milliseconds wait) -> std::optional<Piece> {
+    auto frame = out.Pop(wait);
+    if (frame.empty()) return std::nullopt;
+    REQUIRE(frame.size() >= kTcp + 20);
+    const size_t header = (frame[kTcp + 12] >> 4) * 4u;
+    const size_t total = Get16(frame, 16) - 20u;
+    return Piece{Get32(frame, kTcp + 4),
+                 std::string(frame.begin() + kTcp + header, frame.begin() + kTcp + total),
+                 (frame[kTcp + 13] & 0x01) != 0};
+  };
+
+  segment(0x02, 5000, 0);
+  auto syn_ack = out.Pop();
+  REQUIRE(syn_ack.size() >= kTcp + 24);
+  const u32 base = Get32(syn_ack, kTcp + 4) + 1;
+  segment(0x10, 5001, base);
+
+  // The first flight stops at the window.
+  u32 flight = 0;
+  while (auto piece = take(std::chrono::milliseconds(150))) {
+    CHECK(piece->seq == base + flight);
+    flight += static_cast<u32>(piece->data.size());
+  }
+  CHECK(flight == kWindow);
+
+  // Nothing acknowledged: the same bytes come again from the first one.
+  auto again = take(std::chrono::milliseconds(2000));
+  REQUIRE(again);
+  CHECK(again->seq == base);
+  CHECK(again->data == body.substr(0, again->data.size()));
+  while (take(std::chrono::milliseconds(100))) {
+  }
+
+  // Acknowledge in order until the FIN.
+  std::string received;
+  bool fin = false;
+  for (int i = 0; i < 200 && !fin; ++i) {
+    segment(0x10, 5001, base + static_cast<u32>(received.size()));
+    while (auto piece = take(std::chrono::milliseconds(150))) {
+      if (piece->seq != base + received.size()) continue;  // a resend of something held
+      received += piece->data;
+      if (piece->fin) fin = true;
+    }
+  }
+  CHECK(fin);
+  CHECK(received == body);
+  segment(0x11, 5001, base + static_cast<u32>(received.size()) + 1);
+  server.join();
 }
 #endif

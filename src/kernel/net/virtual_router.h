@@ -13,6 +13,7 @@
 
 #include <array>
 #include <condition_variable>
+#include <deque>
 #include <functional>
 #include <map>
 #include <memory>
@@ -75,6 +76,7 @@ struct VirtualNetworkStats {
   u64 udp_to_upstream = 0;
   u64 udp_from_upstream = 0;
   u64 tcp_resets = 0;
+  u64 tcp_retransmits = 0;
   u64 tcp_connections = 0;
 };
 
@@ -125,8 +127,19 @@ class VirtualRouter {
     MacAddress guest_mac{};
     u32 send_next = 0;     // the router's next sequence number toward the guest
     u32 receive_next = 0;  // the next guest byte the router expects
+    // Bytes the service sent that the guest has not acknowledged, from send_unacked on. The
+    // first in_flight of them are on the wire; the rest wait for the guest's receive window.
+    std::deque<u8> unacked;
+    u32 send_unacked = 0;
+    u32 in_flight = 0;
+    u32 window = 0;  // the guest's advertised receive window (no window scaling is offered)
+    u32 duplicate_acks = 0;
     bool guest_closed = false;
-    bool upstream_closed = false;
+    bool upstream_closed = false;  // the service closed: a FIN follows the last byte
+    bool fin_sent = false;
+    bool fin_acked = false;
+    std::chrono::steady_clock::duration retransmit_timeout{};
+    std::chrono::steady_clock::time_point retransmit_at;
     std::chrono::steady_clock::time_point last_used;
   };
   struct FragmentKey {
@@ -160,6 +173,14 @@ class VirtualRouter {
   void SendTcp(const MacAddress& mac, const FlowKey& key, const TcpFlow& flow, u8 flags,
                std::span<const u8> data = {}, u32 sequence = 0, bool syn = false);
   void ReadTcpUpstream(const FlowKey& key, TcpFlow& flow, std::vector<u8>& buffer);
+  /** Sends queued service bytes (then the FIN) as far as the guest's window allows. */
+  void PumpTcp(const FlowKey& key, TcpFlow& flow);
+  /** Applies a guest acknowledgement: frees acknowledged bytes, retransmits after three
+   * duplicates. */
+  void AcknowledgeTcp(const FlowKey& key, TcpFlow& flow, u32 acknowledged, u32 window,
+                      bool pure_ack);
+  /** Resends everything unacknowledged when the retransmission timer expires. */
+  void RetransmitTcp(const FlowKey& key, TcpFlow& flow);
 
   /** Sends an IPv4 packet to the guest, fragmenting it to the link MTU. */
   void SendIpv4(const MacAddress& destination_mac, u8 protocol, u32 source, u32 destination,

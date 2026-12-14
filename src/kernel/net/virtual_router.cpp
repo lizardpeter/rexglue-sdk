@@ -46,6 +46,10 @@ constexpr u16 kDhcpClientPort = 68;
 constexpr u16 kDnsPort = 53;
 constexpr u32 kDhcpMagic = 0x63825363;
 constexpr auto kFlowIdle = std::chrono::minutes(5);
+// TCP retransmission toward the guest: the first timeout, doubled per expiry up to the cap.
+constexpr auto kRetransmitInitial = std::chrono::milliseconds(250);
+constexpr auto kRetransmitMax = std::chrono::seconds(4);
+constexpr size_t kTcpSegment = kMtu - 40;
 constexpr auto kFragmentLife = std::chrono::seconds(30);
 constexpr MacAddress kBroadcast{0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF};
 
@@ -470,6 +474,9 @@ void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 dest
     flow.guest_mac = source_mac;
     const u32 isn = 0x52455800u ^ (u32{source_port} << 8) ^ static_cast<u32>(stats_.frames_in);
     flow.send_next = isn + 1;
+    flow.send_unacked = isn + 1;
+    flow.window = Load16(segment.data() + 14);
+    flow.retransmit_timeout = kRetransmitInitial;
     flow.receive_next = sequence + 1;
     flow.last_used = std::chrono::steady_clock::now();
     REXKRNL_INFO("NET TCP {}:{} -> service:{} via {}:{}", Ip(source), source_port,
@@ -487,6 +494,9 @@ void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 dest
   }
   TcpFlow& flow = it->second;
   flow.last_used = std::chrono::steady_clock::now();
+  if (flags & 0x10)
+    AcknowledgeTcp(key, flow, acknowledged, Load16(segment.data() + 14),
+                   data.empty() && !(flags & 0x03));
   if (sequence != flow.receive_next) {  // out of order or repeated: acknowledge what we have
     if (!data.empty() || (flags & 0x01)) SendTcp(source_mac, key, flow, 0x10);
     return;
@@ -519,29 +529,93 @@ void VirtualRouter::HandleTcp(const MacAddress& source_mac, u32 source, u32 dest
     flow.socket.Shutdown(1);
   }
   if (!data.empty() || (flags & 0x01)) SendTcp(source_mac, key, flow, 0x10);
-  if (flow.guest_closed && flow.upstream_closed) tcp_flows_.erase(it);
+  if (flow.guest_closed && flow.fin_acked) tcp_flows_.erase(it);
 }
 
 void VirtualRouter::ReadTcpUpstream(const FlowKey& key, TcpFlow& flow, std::vector<u8>& buffer) {
-  constexpr size_t kSegment = kMtu - 40;
   for (;;) {
     const i32 got = flow.socket.Recv(buffer.data(), static_cast<i32>(buffer.size()), 0);
-    if (got < 0) return;  // would block
+    if (got < 0) break;  // would block
     flow.last_used = std::chrono::steady_clock::now();
     if (got == 0) {
-      if (!flow.upstream_closed) {
-        flow.upstream_closed = true;
-        SendTcp(flow.guest_mac, key, flow, 0x11);
-        flow.send_next += 1;
-      }
+      flow.upstream_closed = true;
+      break;
+    }
+    flow.unacked.insert(flow.unacked.end(), buffer.begin(), buffer.begin() + got);
+  }
+  PumpTcp(key, flow);
+}
+
+void VirtualRouter::PumpTcp(const FlowKey& key, TcpFlow& flow) {
+  const size_t queued = flow.unacked.size();
+  bool sent = false;
+  std::vector<u8> piece;
+  while (flow.in_flight < queued && flow.in_flight < flow.window) {
+    const size_t n = std::min({kTcpSegment, queued - flow.in_flight,
+                               static_cast<size_t>(flow.window - flow.in_flight)});
+    piece.assign(flow.unacked.begin() + flow.in_flight,
+                 flow.unacked.begin() + flow.in_flight + n);
+    flow.send_next = flow.send_unacked + flow.in_flight;
+    SendTcp(flow.guest_mac, key, flow, 0x18, piece);
+    flow.in_flight += static_cast<u32>(n);
+    flow.send_next = flow.send_unacked + flow.in_flight;
+    sent = true;
+  }
+  if (flow.upstream_closed && !flow.fin_sent && flow.in_flight == queued) {
+    flow.send_next = flow.send_unacked + flow.in_flight;
+    SendTcp(flow.guest_mac, key, flow, 0x11);
+    flow.fin_sent = true;
+    flow.send_next += 1;
+    sent = true;
+  }
+  const bool outstanding = flow.in_flight > 0 || (flow.fin_sent && !flow.fin_acked) ||
+                           flow.in_flight < queued;  // a closed window is probed on the timer
+  if (sent || (outstanding && flow.retransmit_at == std::chrono::steady_clock::time_point{}))
+    flow.retransmit_at = std::chrono::steady_clock::now() + flow.retransmit_timeout;
+  if (!outstanding) flow.retransmit_at = {};
+}
+
+void VirtualRouter::AcknowledgeTcp(const FlowKey& key, TcpFlow& flow, u32 acknowledged,
+                                   u32 window, bool pure_ack) {
+  const u32 advance = acknowledged - flow.send_unacked;
+  const u32 limit = flow.in_flight + (flow.fin_sent ? 1u : 0u);
+  if (advance > limit) return;  // old, or beyond what was sent
+  if (advance == 0) {
+    if (pure_ack && flow.in_flight > 0 && window == flow.window &&
+        ++flow.duplicate_acks == 3) {
+      flow.duplicate_acks = 0;
+      flow.window = window;
+      RetransmitTcp(key, flow);
       return;
     }
-    for (size_t at = 0; at < static_cast<size_t>(got); at += kSegment) {
-      const size_t n = std::min(kSegment, static_cast<size_t>(got) - at);
-      SendTcp(flow.guest_mac, key, flow, 0x18, std::span<const u8>(buffer.data() + at, n));
-      flow.send_next += static_cast<u32>(n);
+  } else {
+    const u32 bytes = std::min(advance, flow.in_flight);
+    flow.unacked.erase(flow.unacked.begin(), flow.unacked.begin() + bytes);
+    flow.send_unacked += bytes;
+    flow.in_flight -= bytes;
+    if (advance > bytes) {
+      flow.fin_acked = true;
+      flow.send_unacked += 1;
     }
+    flow.duplicate_acks = 0;
+    flow.retransmit_timeout = kRetransmitInitial;
+    flow.retransmit_at = {};
   }
+  flow.window = window;
+  PumpTcp(key, flow);
+}
+
+void VirtualRouter::RetransmitTcp(const FlowKey& key, TcpFlow& flow) {
+  ++stats_.tcp_retransmits;
+  // Go back to the first unacknowledged byte; a closed window gets a one byte probe.
+  const u32 window = flow.window;
+  if (flow.window == 0 && !flow.unacked.empty()) flow.window = 1;
+  flow.in_flight = 0;
+  if (flow.fin_sent && !flow.fin_acked) flow.fin_sent = false;
+  flow.send_next = flow.send_unacked;
+  flow.retransmit_at = {};
+  PumpTcp(key, flow);
+  flow.window = window;
 }
 
 void VirtualRouter::HandleIcmp(const MacAddress& source_mac, u32 source, u32 destination,
@@ -782,10 +856,16 @@ void VirtualRouter::UpstreamLoop() {
     std::erase_if(flows_, [&](const auto& e) { return now - e.second.last_used > kFlowIdle; });
     std::erase_if(tcp_flows_, [&](const auto& e) {
       return now - e.second.last_used > kFlowIdle ||
-             (e.second.guest_closed && e.second.upstream_closed);
+             (e.second.guest_closed && e.second.fin_acked);
     });
     for (auto& [key, flow] : tcp_flows_) {
       if (!flow.upstream_closed) ReadTcpUpstream(key, flow, buffer);
+      if (flow.retransmit_at != std::chrono::steady_clock::time_point{} &&
+          now >= flow.retransmit_at) {
+        flow.retransmit_timeout = std::min<std::chrono::steady_clock::duration>(
+            flow.retransmit_timeout * 2, kRetransmitMax);
+        RetransmitTcp(key, flow);
+      }
     }
     std::vector<FlowKey> keys;
     std::vector<rex::platform::SocketWait> waits;
