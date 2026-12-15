@@ -42,10 +42,20 @@ namespace {
 struct X_HARDWARE_INFO {
   be_u32 flags;
   u8 cpu_count;
-  u8 reserved[11];
+  u8 pci_bridge_revision;
+  u8 reserved[6];
+  be_u16 bldr_magic;
+  be_u16 bldr_flags;
 };
 REX_STATIC_ASSERT_SIZE(X_HARDWARE_INFO, 0x10);
 static_assert(offsetof(X_HARDWARE_INFO, cpu_count) == 4);
+static_assert(offsetof(X_HARDWARE_INFO, bldr_flags) == 0xE);
+
+// The bootloader flag for flash patch slot 1. A console that took a system update keeps the
+// update's patch payloads in one of two slots and its bootloader reports which: XAM then opens
+// media:\XenonCLatin.xttp1 (the 17559 glyphs over the base font, XAM 81699190) and registers
+// xexp1 patch descriptors. The hosted flash tree keeps the update's font patches in slot 1.
+constexpr u16 kBldrFlagPatchSlot1 = 0x1000;
 
 struct X_KERNEL_VERSION {
   be_u16 major;
@@ -89,6 +99,7 @@ X_HANDLE CreateXboxkrnlModule(TitleRuntime& runtime) {
   module.SetVariable(0x0156, p_xbox_hardware_info);
   hardware_info->flags = 0x20;
   hardware_info->cpu_count = 0x06;
+  hardware_info->bldr_flags = kBldrFlagPatchSlot1;
 
   // All 0xFF satisfies any region check.
   u32 p_ex_console_game_region = mem->SystemHeapAlloc(4);
