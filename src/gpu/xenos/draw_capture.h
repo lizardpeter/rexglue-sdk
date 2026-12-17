@@ -39,6 +39,8 @@ class ShaderInterpreter;
  *   with the SDK's shader interpreter: position, 16 interpolators and the misc export, as 18
  *   float4 per vertex;
  * - idx.bin: the draw's vertex indices as u32 after reset index removal, indexing verts.bin;
+ * - vtx.bin: for each verts.bin vertex, the guest vertex index it was run for, as u32, so
+ *   the vertex buffers can be read for the same vertices;
  * - blobs/: guest memory referenced by the draw (vertex buffers, texture levels), deduplicated
  *   by content hash;
  * - shaders/: guest shader microcode and its disassembly.
@@ -84,6 +86,8 @@ class DrawCapture {
   std::FILE* regs_ = nullptr;
   std::FILE* verts_ = nullptr;
   std::FILE* idx_ = nullptr;
+  std::FILE* vtx_ = nullptr;
+  u64 vtx_offset_ = 0;
   u64 verts_offset_ = 0;
   u64 idx_offset_ = 0;
   u64 regs_offset_ = 0;

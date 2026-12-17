@@ -100,7 +100,8 @@ DrawCapture::DrawCapture(const xenos::RegisterFile& register_file, IPhysicalMemo
   regs_ = std::fopen((dir_ / "regs.bin").string().c_str(), "wb");
   verts_ = std::fopen((dir_ / "verts.bin").string().c_str(), "wb");
   idx_ = std::fopen((dir_ / "idx.bin").string().c_str(), "wb");
-  if (!draws_ || !regs_ || !verts_ || !idx_) {
+  vtx_ = std::fopen((dir_ / "vtx.bin").string().c_str(), "wb");
+  if (!draws_ || !regs_ || !verts_ || !idx_ || !vtx_) {
     std::fprintf(stderr, "DRAW_CAPTURE cannot open output in %s\n", dir);
     return;
   }
@@ -108,14 +109,14 @@ DrawCapture::DrawCapture(const xenos::RegisterFile& register_file, IPhysicalMemo
   interpreter_ = std::make_unique<ShaderInterpreter>(register_file_, physical_memory_);
   enabled_ = true;
   std::fprintf(draws_,
-               "{\"t\":\"capture\",\"version\":1,\"export_slots\":%u,\"first\":%u,\"last\":%u,"
+               "{\"t\":\"capture\",\"version\":2,\"export_slots\":%u,\"first\":%u,\"last\":%u,"
                "\"every\":%u,\"step_us\":%llu}\n",
                kExportSlots, first_frame_, last_frame_, every_,
                static_cast<unsigned long long>(step_us_));
 }
 
 DrawCapture::~DrawCapture() {
-  for (std::FILE* f : {draws_, regs_, verts_, idx_}) {
+  for (std::FILE* f : {draws_, regs_, verts_, idx_, vtx_}) {
     if (f) {
       std::fclose(f);
     }
@@ -260,6 +261,9 @@ void DrawCapture::OnDraw(xenos::PrimitiveType prim_type, u32 index_count, bool i
     written = sink.written_;
     verts_offset_ += u64(unique_vertices.size()) * kExportSlots * 4 * sizeof(f32);
   }
+  const u64 vtx_offset = vtx_offset_;
+  std::fwrite(unique_vertices.data(), sizeof(u32), unique_vertices.size(), vtx_);
+  vtx_offset_ += u64(unique_vertices.size()) * sizeof(u32);
   const u64 idx_offset = idx_offset_;
   std::fwrite(local_indices.data(), sizeof(u32), local_indices.size(), idx_);
   idx_offset_ += u64(local_indices.size()) * sizeof(u32);
@@ -306,7 +310,7 @@ void DrawCapture::OnDraw(xenos::PrimitiveType prim_type, u32 index_count, bool i
       "{\"t\":\"draw\",\"frame\":%u,\"draw\":%u,\"seq\":%llu,\"prim\":%u,\"index_count\":%u,"
       "\"indexed\":%s,\"restarts\":%u,\"vs\":\"%s\",\"ps\":\"%s\",\"regs\":[%llu,%u],"
       "\"verts\":[%llu,%zu],\"interpreted\":%s,\"exports\":%u,\"idx\":[%llu,%zu],"
-      "\"vertex_indices\":[%u,%u],\"vbufs\":[%s],\"textures\":[%s]}\n",
+      "\"vtx\":[%llu,%zu],\"vbufs\":[%s],\"textures\":[%s]}\n",
       frame_, draw, static_cast<unsigned long long>(draw_seq_), static_cast<u32>(prim_type),
       index_count, indexed ? "true" : "false", restarts,
       Hex(vertex_shader->GetUcodeDataHash()).c_str(),
@@ -314,8 +318,8 @@ void DrawCapture::OnDraw(xenos::PrimitiveType prim_type, u32 index_count, bool i
       static_cast<unsigned long long>(regs_offset), changed,
       static_cast<unsigned long long>(verts_offset), interpreted ? unique_vertices.size() : 0,
       interpreted ? "true" : "false", written, static_cast<unsigned long long>(idx_offset),
-      local_indices.size(), unique_vertices.empty() ? 0 : unique_vertices.front(),
-      unique_vertices.empty() ? 0 : unique_vertices.back(), vbufs.c_str(), textures.c_str());
+      local_indices.size(), static_cast<unsigned long long>(vtx_offset), unique_vertices.size(),
+      vbufs.c_str(), textures.c_str());
   ++draw_seq_;
 }
 
@@ -330,7 +334,7 @@ u64 DrawCapture::OnSwap(u32 width, u32 height) {
     if (InFrame()) {
       std::fprintf(draws_, "{\"t\":\"frame\",\"frame\":%u,\"draws\":%u,\"width\":%u,\"height\":%u}\n",
                    frame_, draw_in_frame_, width, height);
-      for (std::FILE* f : {draws_, regs_, verts_, idx_}) {
+      for (std::FILE* f : {draws_, regs_, verts_, idx_, vtx_}) {
         std::fflush(f);
       }
     }
