@@ -48,6 +48,7 @@ constinit u64 g_guest_system_time_base = 0;
 constinit std::pair<u64, u64> g_guest_tick_ratio{1, 1};
 
 u64 g_last_guest_tick_count = 0;
+bool g_guest_clock_stepped = false;
 constinit u64 g_last_host_tick_count = 0;
 std::mutex g_tick_mutex;
 
@@ -88,8 +89,10 @@ std::unique_lock<std::mutex> LockAndUpdateGuestClock() {
   const u64 host_tick_delta =
       host_tick_count > g_last_host_tick_count ? host_tick_count - g_last_host_tick_count : 0;
   g_last_host_tick_count = host_tick_count;
-  g_last_guest_tick_count +=
-      mul_div(host_tick_delta, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
+  if (!g_guest_clock_stepped) {
+    g_last_guest_tick_count +=
+        mul_div(host_tick_delta, g_guest_tick_ratio.first, g_guest_tick_ratio.second);
+  }
   return lock;
 }
 
@@ -162,6 +165,21 @@ u64 Clock::QueryGuestTickCount() {
 
   const auto lock = LockAndUpdateGuestClock();
   return g_last_guest_tick_count;
+}
+
+void Clock::SetGuestClockStepped(bool stepped) {
+  const auto lock = LockAndUpdateGuestClock();
+  g_guest_clock_stepped = stepped;
+}
+
+bool Clock::IsGuestClockStepped() {
+  std::lock_guard<std::mutex> lock(g_tick_mutex);
+  return g_guest_clock_stepped;
+}
+
+void Clock::AdvanceGuestTime(u64 microseconds) {
+  const auto lock = LockAndUpdateGuestClock();
+  g_last_guest_tick_count += mul_div(microseconds, GuestTickFrequencyLocked(), 1000000);
 }
 
 u64 Clock::QueryGuestSystemTime() {

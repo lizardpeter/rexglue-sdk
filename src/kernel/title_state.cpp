@@ -1,3 +1,4 @@
+#include <cstdlib>
 #include <atomic>
 #include <bit>
 #include <format>
@@ -209,6 +210,11 @@ Result<void> TitleState::LoadKernel() {
   Clock::SetGuestTickFrequency(50000000);
   Clock::SetGuestSystemTimeBase(Clock::QueryHostSystemTime());
   Clock::SetGuestTimeScalar(1.0);
+  // Capture diagnostic (X360_GUEST_CLOCK_STEP_US): guest time advances by this many microseconds
+  // per presented frame instead of with host time. Unset, the clock follows host time.
+  if (const char* step = std::getenv("X360_GUEST_CLOCK_STEP_US"); step && std::atoi(step) > 0) {
+    Clock::SetGuestClockStepped(true);
+  }
 
   platform::WidenProcessAffinity();
 

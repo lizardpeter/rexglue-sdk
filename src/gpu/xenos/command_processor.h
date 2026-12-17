@@ -373,6 +373,8 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   IGuestInterrupts& guest_interrupts_;
   XenosGraphicsDriverBase* graphics_system_ = nullptr;
   xenos::RegisterFile* register_file_ = nullptr;
+  /** Scene capture diagnostic, inert unless X360_DRAW_CAPTURE_DIR is set. */
+  std::unique_ptr<class DrawCapture> draw_capture_;
   rex::log::OncePerKey<xenos::RegisterFile::kRegisterCount> unknown_write_once_;
 
   std::atomic<bool> worker_running_;

@@ -24,6 +24,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/chrono.h>
 #include "gpu/xenos/command_processor.h"
+#include "gpu/xenos/draw_capture.h"
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 #include "gpu/xenos/physical_memory.h"
 #include <rex/xenos/texture.h>
@@ -92,6 +93,7 @@ CommandProcessor::CommandProcessor(XenosGraphicsDriverBase* graphics_system, con
       write_ptr_index_event_(rex::platform::Event::CreateAutoResetEvent(false)),
       write_ptr_index_(0) {
   REX_ASSERT(write_ptr_index_event_ != nullptr);
+  draw_capture_ = std::make_unique<DrawCapture>(*register_file_, physical_memory_);
 }
 
 CommandProcessor::~CommandProcessor() = default;
@@ -1037,6 +1039,10 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   reader->AdvanceRead((count - 4) * sizeof(u32));
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
+  if (const u64 step_us = draw_capture_->OnSwap(frontbuffer_width, frontbuffer_height)) {
+    // Capture diagnostic: the stepped guest clock moves one frame per presented frame.
+    rex::Clock::AdvanceGuestTime(step_us);
+  }
   if (graphics_system_) {
     graphics_system_->NotifySwap();
   }
@@ -1436,6 +1442,17 @@ bool CommandProcessor::ExecutePacketType3Draw(memory::RingBuffer* reader,
           xenos::IsMajorModeExplicit(vgt_draw_initiator.major_mode, vgt_draw_initiator.prim_type);
       draw_succeeded = IssueDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
                                  is_indexed ? &index_buffer_info : nullptr, major_mode_explicit);
+      if (draw_succeeded && draw_capture_->IsEnabled()) {
+        if (register_file_->Get<xenos::reg::RB_MODECONTROL>().edram_mode ==
+            xenos::EDRAMMode::kCopy) {
+          draw_capture_->OnCopy();
+        } else {
+          draw_capture_->OnDraw(vgt_draw_initiator.prim_type, vgt_draw_initiator.num_indices,
+                                is_indexed, index_buffer_info.guest_base, index_buffer_info.format,
+                                index_buffer_info.endianness, GetActiveVertexShader(),
+                                GetActivePixelShader());
+        }
+      }
       if (!draw_succeeded) {
         auto vgt_output_path_cntl = register_file_->Get<xenos::reg::VGT_OUTPUT_PATH_CNTL>();
         auto vgt_hos_cntl = register_file_->Get<xenos::reg::VGT_HOS_CNTL>();

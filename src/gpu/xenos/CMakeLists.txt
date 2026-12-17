@@ -7,6 +7,7 @@ set(REXGPU_XENOS_BASE_SOURCES
     command_processor.cpp
     draw_extent_estimator.cpp
     draw_state.cpp
+    draw_capture.cpp
     index_conversion.cpp
     primitive_processor.cpp
     pipeline/render_target/cache.cpp

@@ -90,6 +90,17 @@ class REX_API Clock {
   static u64 QueryGuestTickCount();
 
   /**
+   * Stops host time from advancing the guest clock. Guest time then moves only through
+   * AdvanceGuestTime. A capture diagnostic: it gives every presented frame the same guest time
+   * step however long the host takes to draw it. Off unless set.
+   */
+  static void SetGuestClockStepped(bool stepped);
+  static bool IsGuestClockStepped();
+
+  /** Moves the stepped guest clock forward by a duration in microseconds. */
+  static void AdvanceGuestTime(u64 microseconds);
+
+  /**
    * @return The guest system time as a scaled FILETIME. It equals host system time when
    *         no_scaling is true.
    */
