@@ -9,6 +9,7 @@
  * @modified    Tom Clay, 2026 - Adapted for ReXGlue runtime
  */
 
+#include <cstdlib>
 #include "gpu/xenos/xenos_graphics_driver_base.h"
 
 #include <algorithm>
@@ -164,6 +165,29 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
     const f64 nanoseconds_per_tick = 1e9 / static_cast<f64>(guest_tick_frequency);
     constexpr std::chrono::milliseconds kLongestSleep{50};
     u64 last_frame_time = Clock::QueryGuestTickCount();
+    if (Clock::IsGuestClockStepped()) {
+      // Capture diagnostic (X360_GUEST_CLOCK_STEP_US): guest time does not follow host time, so
+      // each vblank advances it by one step, and the next vblank waits for the guest to present
+      // a frame. Before the first present, or when a frame takes longer than the timeout
+      // (X360_GUEST_CLOCK_VBLANK_TIMEOUT_MS, default 20000), a vblank is delivered anyway.
+      const char* step_env = std::getenv("X360_GUEST_CLOCK_STEP_US");
+      const u64 step_us = step_env ? static_cast<u64>(std::atoll(step_env)) : 16667;
+      const char* timeout_env = std::getenv("X360_GUEST_CLOCK_VBLANK_TIMEOUT_MS");
+      const auto frame_timeout =
+          std::chrono::milliseconds(timeout_env ? std::atoll(timeout_env) : 20000);
+      u64 seen = 0;
+      while (vsync_worker_running_) {
+        Clock::AdvanceGuestTime(step_us);
+        MarkVblank();
+        std::unique_lock lock(frame_mutex_);
+        const auto timeout = seen ? frame_timeout : std::chrono::milliseconds(100);
+        frame_signal_.wait_for(lock, timeout, [&] {
+          return swap_count_ > seen || !vsync_worker_running_.load();
+        });
+        seen = swap_count_;
+      }
+      return;
+    }
     while (vsync_worker_running_) {
       u64 interval_ticks = IsVSyncEnabled() ? vsync_interval_ticks : no_vsync_interval_ticks;
       DeliverVblanks(

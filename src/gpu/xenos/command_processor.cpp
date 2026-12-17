@@ -1039,10 +1039,7 @@ bool CommandProcessor::ExecutePacketType3_XE_SWAP(memory::RingBuffer* reader,
   reader->AdvanceRead((count - 4) * sizeof(u32));
 
   IssueSwap(frontbuffer_ptr, frontbuffer_width, frontbuffer_height);
-  if (const u64 step_us = draw_capture_->OnSwap(frontbuffer_width, frontbuffer_height)) {
-    // Capture diagnostic: the stepped guest clock moves one frame per presented frame.
-    rex::Clock::AdvanceGuestTime(step_us);
-  }
+  draw_capture_->OnSwap(frontbuffer_width, frontbuffer_height);
   if (graphics_system_) {
     graphics_system_->NotifySwap();
   }
