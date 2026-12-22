@@ -57,6 +57,43 @@ u32 XexCheckExecutablePrivilege_entry(u32 privilege) {
   return (flags & mask) > 0;
 }
 
+/**
+ * The loaded user module whose image holds pc (retail 8007B498, XexPcToFileHeader). A module name
+ * or handle of -1 means this for the address the export returns to, so that code in a DLL can ask
+ * for its own module.
+ */
+Pinned<ModuleObject> ModuleAtAddress(u32 pc) {
+  auto& runtime = kernel::GetCurrent();
+  for (const X_HANDLE handle : runtime.GetModuleRegistry().GetUserModules()) {
+    auto module = runtime.GetObjectTable().Get<ModuleObject>(handle);
+    const auto* xex = module ? module->GetXEX() : nullptr;
+    if (xex && pc >= xex->GetBaseAddress() && pc - xex->GetBaseAddress() < xex->GetImageSize()) {
+      return module;
+    }
+  }
+  return {};
+}
+
+constexpr u32 kCallingModule = 0xFFFFFFFF;
+
+/**
+ * @param entry Receives the module's loader entry; it is left alone when no module holds pc.
+ * @return The base of the image, 0 when no module holds pc.
+ */
+u32 XexPcToFileHeader_entry(u32 pc, MappedU32 entry) {
+  const auto module = ModuleAtAddress(pc);
+  if (!module) return 0;
+  *entry = module->hmodule_ptr;
+  return module->GetXEX()->GetBaseAddress();
+}
+
+/** XexGetModuleHandle for the name -1. */
+u32 GetCallingModuleHandle_entry(u32 pc, MappedU32 hmodule_ptr) {
+  const auto module = ModuleAtAddress(pc);
+  *hmodule_ptr = module ? module->hmodule_ptr : 0;
+  return module ? X_STATUS_SUCCESS : X_STATUS_NOT_FOUND;
+}
+
 u32 XexGetModuleHandle_entry(MappedString module_name, MappedU32 hmodule_ptr) {
   X_HANDLE module_handle = 0;
 
@@ -324,8 +361,31 @@ u32 XexSetLastKdcTime_entry(u64 time) {
 
 REX_EXPORT(__imp__XexCheckExecutablePrivilege,
            rex::kernel::xboxkrnl::XexCheckExecutablePrivilege_entry)
-REX_EXPORT(__imp__XexGetModuleHandle, rex::kernel::xboxkrnl::XexGetModuleHandle_entry)
-REX_EXPORT(__imp__XexGetModuleSection, rex::kernel::xboxkrnl::XexGetModuleSection_entry)
+
+REX_HOOK_RAW(__imp__XexGetModuleHandle) {
+  using namespace rex::kernel::xboxkrnl;
+  if (ctx.r3.u32 != kCallingModule) {
+    ::rex::ppc::GuestToHostThunk<XexGetModuleHandle_entry>(ctx, base);
+    return;
+  }
+  ctx.r3.u64 = static_cast<::rex::u32>(ctx.lr);
+  ::rex::ppc::GuestToHostThunk<GetCallingModuleHandle_entry>(ctx, base);
+}
+
+REX_HOOK_RAW(__imp__XexGetModuleSection) {
+  using namespace rex::kernel::xboxkrnl;
+  if (ctx.r3.u32 == kCallingModule) {
+    const auto module = ModuleAtAddress(static_cast<::rex::u32>(ctx.lr));
+    if (!module) {
+      ctx.r3.u64 = rex::kernel::X_STATUS_INVALID_HANDLE;
+      return;
+    }
+    ctx.r3.u64 = module->hmodule_ptr;
+  }
+  ::rex::ppc::GuestToHostThunk<XexGetModuleSection_entry>(ctx, base);
+}
+REX_EXPORT(__imp__XexPcToFileHeader, rex::kernel::xboxkrnl::XexPcToFileHeader_entry)
+
 REX_EXPORT(__imp__XexLoadImage, rex::kernel::xboxkrnl::XexLoadImage_entry)
 REX_EXPORT(__imp__XexUnloadImage, rex::kernel::xboxkrnl::XexUnloadImage_entry)
 REX_EXPORT(__imp__XexUnloadImageAndExitThread,
@@ -338,7 +398,6 @@ REX_EXPORT(__imp__XexVerifyImageHeaders, rex::kernel::xboxkrnl::XexVerifyImageHe
 
 REX_EXPORT_STUB(__imp__XexLoadExecutable);
 REX_EXPORT_STUB(__imp__XexLoadImageFromMemory);
-REX_EXPORT_STUB(__imp__XexPcToFileHeader);
 REX_EXPORT_STUB(__imp__XexRegisterPatchDescriptor);
 REX_EXPORT_STUB(__imp__XexSendDeferredNotifications);
 REX_EXPORT_STUB(__imp__XexStartExecutable);

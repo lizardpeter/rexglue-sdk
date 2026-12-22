@@ -236,6 +236,30 @@ REX_TEST_CASE("modules: XexUnloadImageAndExitThread unloads the module and ends 
   });
 }
 
+REX_TEST_CASE("modules: code in a module can ask for its own module", "[kernel][module]") {
+  KernelFixture fixture(PopulateImages);
+  fixture.RunOnGuestThread([](Caller& c) {
+    RegisterImages(c.GetRuntime());
+    const u32 out = c.Alloc(4);
+    REQUIRE(c.Kernel("XexLoadImage", {c.AllocString(kPathA), 8, 0, out}) == 0);
+    const u32 hmodule = c.Load32(out);
+    const auto lr = c.GetContext().lr;
+
+    c.GetContext().lr = kImageBase + 0x100;
+    CHECK(c.Kernel("XexGetModuleHandle", {0xFFFFFFFF, out}) == 0);
+    CHECK(c.Load32(out) == hmodule);
+    c.GetContext().lr = kImageBase - 4;  // outside it
+    CHECK(c.Kernel("XexGetModuleHandle", {0xFFFFFFFF, out}) == 0xC0000225u);
+    CHECK(c.Load32(out) == 0);
+    c.GetContext().lr = lr;
+
+    CHECK(c.Kernel("XexPcToFileHeader", {kImageBase + 0x100, out}) == kImageBase);
+    CHECK(c.Load32(out) == hmodule);
+    CHECK(c.Kernel("XexPcToFileHeader", {kImageBase - 4, out}) == 0);
+    CHECK(c.Kernel("XexUnloadImage", {hmodule}) == 0);
+  });
+}
+
 REX_TEST_CASE("modules: a module with code that is not recompiled is refused, not attached raw",
               "[kernel][module]") {
   KernelFixture fixture(PopulateImages);
