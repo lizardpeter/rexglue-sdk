@@ -282,6 +282,9 @@ X_STATUS SignalAndWait(TitleRuntime& runtime, const ObjectPin& signal_object,
           return rex::platform::Wait(wait.handle, true, left);
         }
         signaled = true;
+        if (auto* event = std::get_if<EventObject>(&signal_object.GetData())) {
+          event->NoteHostSignal();
+        }
         return rex::platform::SignalAndWait(signal.handle, wait.handle, true, left);
       },
       IsCallback);

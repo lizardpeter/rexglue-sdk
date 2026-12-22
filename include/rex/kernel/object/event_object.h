@@ -19,6 +19,7 @@
 
 #include <atomic>
 #include <memory>
+#include <mutex>
 
 #include <rex/assert.h>
 #include <rex/kernel/object/object.h>
@@ -92,6 +93,30 @@ struct EventObject : IGuestEvent {
   REX_KERNEL_API i32 Pulse();
 
   REX_KERNEL_API i32 Reset() override;
+
+  /**
+   * Names the title's view of this event, which Set, Pulse and Reset keep up to date.
+   *
+   * The console's kernel keeps the state of an event in SignalState, and titles read it there with
+   * no kernel call (KeReadStateEvent is an inline read). Only a notification event is mirrored: no
+   * wait changes it, so the value is exact. A synchronization event is consumed by host waits.
+   *
+   * @param header The dispatch header in guest memory, which must outlive its use by the title.
+   */
+  REX_KERNEL_API void MirrorTo(X_DISPATCH_HEADER* header);
+
+  /**
+   * Records that the host event is about to be signaled by a combined signal and wait, which
+   * reaches it without Set.
+   */
+  REX_KERNEL_API void NoteHostSignal();
+
+ private:
+  void Publish(bool signaled);
+
+  /** Orders the host event and the guest's view of it between threads. */
+  std::mutex state_mutex_;
+  X_DISPATCH_HEADER* guest_header_ = nullptr;
 };
 
 }  // namespace rex::kernel

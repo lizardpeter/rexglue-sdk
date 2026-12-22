@@ -57,17 +57,39 @@ void EventObject::Query(u32* out_type, u32* out_state) {
   }
 }
 
+void EventObject::MirrorTo(X_DISPATCH_HEADER* header) {
+  std::lock_guard lock(state_mutex_);
+  guest_header_ = header;
+}
+
+void EventObject::Publish(bool signaled) {
+  if (guest_header_ != nullptr && manual_reset) {
+    guest_header_->signal_state = signaled ? 1 : 0;
+  }
+}
+
+void EventObject::NoteHostSignal() {
+  std::lock_guard lock(state_mutex_);
+  Publish(true);
+}
+
 i32 EventObject::Set() {
+  std::lock_guard lock(state_mutex_);
+  Publish(true);
   event->Set();
   return 1;
 }
 
 i32 EventObject::Pulse() {
+  std::lock_guard lock(state_mutex_);
   event->Pulse();
+  Publish(false);
   return 1;
 }
 
 i32 EventObject::Reset() {
+  std::lock_guard lock(state_mutex_);
+  Publish(false);
   event->Reset();
   return 1;
 }

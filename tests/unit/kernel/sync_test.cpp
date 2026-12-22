@@ -303,6 +303,28 @@ REX_TEST_CASE("events: KeInitializeEvent on an initialized event reuses its obje
   });
 }
 
+REX_TEST_CASE("events: a notification event shows its state in guest memory", "[kernel][events]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    constexpr u32 kSignalState = 4;
+    // A static event, as XAM's at 81A83018: the title fills the header and never initializes it.
+    const u32 event = c.Alloc(0x10);
+    c.Store32(event + 8, event + 8);
+    c.Store32(event + 0xC, event + 8);
+    c.Kernel("KeSetEvent", {event, 1, 0});
+    CHECK(c.Load32(event + kSignalState) == 1);
+    CHECK(WaitObject(c, event, 0) == 0);
+    CHECK(c.Load32(event + kSignalState) == 1);
+    c.Kernel("KeResetEvent", {event});
+    CHECK(c.Load32(event + kSignalState) == 0);
+    CHECK(WaitObject(c, event, 0) == kTimeout);
+    c.Kernel("KeSetEvent", {event, 1, 0});
+    c.Kernel("KePulseEvent", {event, 1, 0});
+    CHECK(c.Load32(event + kSignalState) == 0);
+    CHECK(WaitObject(c, event, 0) == kTimeout);
+  });
+}
+
 namespace {
 
 std::atomic<int> g_timer_dpc_runs{0};

@@ -224,6 +224,9 @@ KernelObject* ObjectTable::Register(std::unique_ptr<KernelObject> object,
   KernelObject* raw = object.get();
   if (options.block.address) {
     block_objects_.insert_or_assign(options.block.address, raw);
+    if (auto* event = std::get_if<EventObject>(&raw->data); event != nullptr && memory_) {
+      event->MirrorTo(memory_->TranslateVirtual<X_DISPATCH_HEADER*>(options.block.address));
+    }
   }
   objects_.emplace(raw, std::move(object));
   return raw;
