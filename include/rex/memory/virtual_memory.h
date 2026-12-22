@@ -196,8 +196,10 @@ REX_API bool UnmapFileView(FileMappingHandle handle, void* base_address, size_t 
 /**
  * Replaces the host pages at address, inside a view MapFileView made, with the mapping's bytes
  * at file_offset, so the same bytes are reachable at two addresses. Both address and
- * file_offset are page aligned. Returns false when the platform cannot replace part of a view
- * (Windows: a view placed in a placeholder is replaced whole).
+ * file_offset are page aligned. On Windows the first replacement of a range holds the process's
+ * other threads while it splits the view around it.
+ *
+ * @return False when the pages are not all in views of MapFileView, or the system refused.
  */
 REX_API bool RemapFileView(FileMappingHandle handle, void* address, size_t length,
                            PageAccess access, size_t file_offset);

@@ -846,7 +846,7 @@ u32 MmIsAddressValid_entry(u32 address) {
 // the pages from target (MiDoubleMapPage), so the bytes are reachable at both. The checked
 // kernel asserts page-aligned addresses and a nonzero count (and its own address ranges, which
 // the hosted address space does not share). XAM's SwitchToMicroFiber runs each coroutine on its own stack pages mapped into the
-// fiber's stack window this way. A request the host cannot alias stops the title (no aliasing on Windows yet).
+// fiber's stack window this way. A request the host cannot alias stops the title.
 void MmDoubleMapMemory_entry(u32 target, u32 source, u32 page_count, [[maybe_unused]] u32 flags) {
   if (!page_count || target % 0x1000 || source % 0x1000) {
     REXSYS_FATAL("MmDoubleMapMemory: invalid request target={:08X} source={:08X} pages={}",

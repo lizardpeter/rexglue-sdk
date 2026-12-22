@@ -11,9 +11,13 @@
 
 #include "platform_win.h"
 
+#include <algorithm>
 #include <format>
+#include <map>
+#include <mutex>
 #include <random>
 #include <string_view>
+#include <vector>
 
 #include <rex/logging/log_category.h>
 #include <rex/memory/virtual_memory.h>
@@ -85,6 +89,38 @@ PageAccess ToXeniaProtectFlags(DWORD access) {
   }
 }
 
+namespace {
+
+/**
+ * Runs an operation on each allocation a range spans. RemapFileView splits a view into several,
+ * and VirtualProtect and VirtualAlloc take only one at a time.
+ */
+template <typename Operation>
+bool ForEachAllocation(void* base_address, size_t length, const Operation& operation) {
+  u8* const end = static_cast<u8*>(base_address) + length;
+  u8* start = static_cast<u8*>(base_address);
+  while (start < end) {
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(start, &info, sizeof(info)) || info.State == MEM_FREE) {
+      return false;
+    }
+    const void* const allocation = info.AllocationBase;
+    u8* next = start;
+    while (next < end && VirtualQuery(next, &info, sizeof(info)) && info.State != MEM_FREE &&
+           info.AllocationBase == allocation) {
+      next = static_cast<u8*>(info.BaseAddress) + info.RegionSize;
+    }
+    next = std::min(next, end);
+    if (!operation(start, static_cast<size_t>(next - start))) {
+      return false;
+    }
+    start = next;
+  }
+  return true;
+}
+
+}  // namespace
+
 bool IsWritableExecutableMemorySupported() {
 #ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
   return true;
@@ -112,7 +148,14 @@ void* AllocFixed(void* base_address, size_t length, AllocationType allocation_ty
   }
   DWORD protect = ToWin32ProtectFlags(access);
 #ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
-  return VirtualAlloc(base_address, length, alloc_type, protect);
+  void* result = VirtualAlloc(base_address, length, alloc_type, protect);
+  if (!result && base_address && allocation_type == AllocationType::kCommit &&
+      ForEachAllocation(base_address, length, [=](void* start, size_t size) {
+        return VirtualAlloc(start, size, alloc_type, protect) != nullptr;
+      })) {
+    result = base_address;
+  }
+  return result;
 #else
   return VirtualAllocFromApp(base_address, length, static_cast<ULONG>(alloc_type),
                              static_cast<ULONG>(protect));
@@ -144,6 +187,18 @@ bool Protect(void* base_address, size_t length, PageAccess access, PageAccess* o
 #ifdef REX_BASE_MEMORY_WIN_USE_DESKTOP_FUNCTIONS
   DWORD old_protect = 0;
   BOOL result = VirtualProtect(base_address, length, new_protect, &old_protect);
+  if (!result) {
+    bool first = true;
+    result = ForEachAllocation(base_address, length, [&](void* start, size_t size) {
+      DWORD previous = 0;
+      const BOOL changed = VirtualProtect(start, size, new_protect, &previous);
+      if (first) {
+        old_protect = previous;
+        first = false;
+      }
+      return changed != FALSE;
+    });
+  }
 #else
   ULONG old_protect = 0;
   BOOL result =
@@ -273,6 +328,218 @@ void* ReplacePlaceholder(HANDLE handle, void* placeholder, size_t length, DWORD 
 #endif
 }
 
+/** A view in a placeholder, as MapFileView made it or RemapFileView left it. */
+struct MappedView {
+  size_t length = 0;
+  FileMappingHandle handle = nullptr;
+  size_t file_offset = 0;
+  DWORD protect = 0;  // the protection it was mapped with, which bounds VirtualProtect
+};
+
+struct ViewTable {
+  std::mutex mutex;
+  std::map<u8*, MappedView> views;
+};
+
+ViewTable& GetViewTable() {
+  static ViewTable table;
+  return table;
+}
+
+/**
+ * Holds every other thread of the process still. Replacing a view takes it out of the address
+ * space for a moment, and the guest's threads use the pages around the replaced ones all the
+ * time. While they are held any of them may own the heap's lock, or a logger's, so the holder
+ * must make system calls only.
+ */
+class OtherThreadsHeld {
+ public:
+  OtherThreadsHeld() {
+    threads_.reserve(kMaximumThreads);
+    using NtGetNextThreadFunction = LONG(NTAPI*)(HANDLE process, HANDLE thread, ACCESS_MASK access,
+                                                 ULONG attributes, ULONG flags, HANDLE* next);
+    static const auto kNextThread = reinterpret_cast<NtGetNextThreadFunction>(
+        GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread"));
+    if (!kNextThread) {
+      return;
+    }
+    // A thread that still runs can start another, so go around until a pass finds none.
+    for (bool found = true; found;) {
+      found = false;
+      HANDLE previous = nullptr;
+      HANDLE thread = nullptr;
+      while (kNextThread(GetCurrentProcess(), previous,
+                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
+                             THREAD_QUERY_LIMITED_INFORMATION,
+                         0, 0, &thread) >= 0) {
+        if (previous) {
+          CloseHandle(previous);
+        }
+        previous = thread;
+        const DWORD id = GetThreadId(thread);
+        if (id == GetCurrentThreadId() ||
+            std::ranges::any_of(threads_, [id](const Thread& held) { return held.id == id; })) {
+          continue;
+        }
+        if (threads_.size() == kMaximumThreads) {
+          CloseHandle(previous);
+          return;
+        }
+        HANDLE own = nullptr;
+        if (!DuplicateHandle(GetCurrentProcess(), thread, GetCurrentProcess(), &own, 0, FALSE,
+                             DUPLICATE_SAME_ACCESS)) {
+          CloseHandle(previous);
+          return;
+        }
+        if (SuspendThread(own) == static_cast<DWORD>(-1)) {
+          CloseHandle(own);  // it is ending
+          continue;
+        }
+        // SuspendThread only asks; reading the context waits until the thread has stopped.
+        CONTEXT context;
+        context.ContextFlags = CONTEXT_CONTROL;
+        GetThreadContext(own, &context);
+        threads_.push_back({own, id});
+        found = true;
+      }
+      if (previous) {
+        CloseHandle(previous);
+      }
+    }
+    complete_ = true;
+  }
+
+  ~OtherThreadsHeld() {
+    for (const Thread& thread : threads_) {
+      ResumeThread(thread.handle);
+      CloseHandle(thread.handle);
+    }
+  }
+
+  OtherThreadsHeld(const OtherThreadsHeld&) = delete;
+  OtherThreadsHeld& operator=(const OtherThreadsHeld&) = delete;
+
+  [[nodiscard]] bool IsComplete() const { return complete_; }
+
+ private:
+  static constexpr size_t kMaximumThreads = 4096;
+
+  struct Thread {
+    HANDLE handle;
+    DWORD id;
+  };
+
+  std::vector<Thread> threads_;
+  bool complete_ = false;
+};
+
+struct ProtectedRange {
+  void* address;
+  size_t length;
+  DWORD protect;
+};
+
+/**
+ * Lists the committed ranges of a view whose protection is not the one it was mapped with.
+ *
+ * @return False when ranges has no room left. It is never made larger.
+ */
+bool ReadProtections(u8* base, const MappedView& view, std::vector<ProtectedRange>& ranges) {
+  for (u8* at = base; at < base + view.length;) {
+    MEMORY_BASIC_INFORMATION info;
+    if (!VirtualQuery(at, &info, sizeof(info))) {
+      return false;
+    }
+    if (info.State == MEM_COMMIT && info.Protect != view.protect) {
+      if (ranges.size() == ranges.capacity()) {
+        return false;
+      }
+      ranges.push_back({at, info.RegionSize, info.Protect});
+    }
+    at += info.RegionSize;
+  }
+  return true;
+}
+
+/**
+ * Splits the view holding edge there, so that a view starts at edge. Both parts keep their
+ * bytes and the protection of every page.
+ */
+bool SplitView(ViewTable& table, u8* edge) {
+  auto after = table.views.upper_bound(edge);
+  if (after == table.views.begin()) {
+    return false;
+  }
+  const auto found = std::prev(after);
+  u8* const base = found->first;
+  const MappedView whole = found->second;
+  if (edge == base || edge == base + whole.length) {
+    return true;
+  }
+  if (edge > base + whole.length) {
+    return false;
+  }
+  MappedView first = whole;
+  first.length = static_cast<size_t>(edge - base);
+  MappedView second = whole;
+  second.length = whole.length - first.length;
+  second.file_offset = whole.file_offset + first.length;
+
+  for (size_t room = 4096;; room *= 2) {
+    std::vector<ProtectedRange> protections;
+    protections.reserve(room);
+    bool read = false;
+    bool replaced = false;
+    DWORD error = 0;
+    {
+      const OtherThreadsHeld held;
+      if (!held.IsComplete()) {
+        return false;
+      }
+      read = ReadProtections(base, whole, protections);
+      if (read) {
+        replaced =
+            UnmapViewOfFileEx(base, MEM_PRESERVE_PLACEHOLDER) &&
+            VirtualFree(base, first.length, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+            ReplacePlaceholder(first.handle, base, first.length, first.protect,
+                               first.file_offset) == base &&
+            ReplacePlaceholder(second.handle, edge, second.length, second.protect,
+                               second.file_offset) == edge;
+        for (const ProtectedRange& range : protections) {
+          DWORD old_protect = 0;
+          u8* const start = static_cast<u8*>(range.address);
+          u8* const end = start + range.length;
+          if (start < edge && end > edge) {
+            replaced = replaced &&
+                       VirtualProtect(start, static_cast<size_t>(edge - start), range.protect,
+                                      &old_protect) &&
+                       VirtualProtect(edge, static_cast<size_t>(end - edge), range.protect,
+                                      &old_protect);
+          } else {
+            replaced =
+                replaced && VirtualProtect(start, range.length, range.protect, &old_protect);
+          }
+        }
+        error = GetLastError();
+      }
+    }
+    if (read) {
+      if (!replaced) {
+        REXSYS_ERROR("Splitting a {} byte file view failed (error {})", whole.length,
+                     error);
+        return false;
+      }
+      break;
+    }
+    if (room >= size_t{1} << 20) {
+      return false;
+    }
+  }
+  found->second = first;
+  table.views.emplace(edge, second);
+  return true;
+}
+
 }  // namespace
 
 void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, PageAccess access,
@@ -292,20 +559,87 @@ void* MapFileView(FileMappingHandle handle, void* base_address, size_t length, P
     VirtualFree(placeholder, 0, MEM_RELEASE);
     return nullptr;
   }
+  ViewTable& table = GetViewTable();
+  const std::scoped_lock lock(table.mutex);
+  table.views[static_cast<u8*>(mapping)] = {length, handle, file_offset,
+                                            ToWin32ProtectFlags(access)};
   return mapping;
 }
 
-bool UnmapFileView([[maybe_unused]] FileMappingHandle handle, void* base_address,
-                   [[maybe_unused]] size_t length) {
-  return UnmapViewOfFile(base_address) ? true : false;
+bool UnmapFileView([[maybe_unused]] FileMappingHandle handle, void* base_address, size_t length) {
+  ViewTable& table = GetViewTable();
+  const std::scoped_lock lock(table.mutex);
+  u8* const base = static_cast<u8*>(base_address);
+  const auto first = table.views.find(base);
+  if (first == table.views.end()) {
+    return false;
+  }
+  // RemapFileView may have left it in several parts.
+  const auto last = table.views.lower_bound(base + std::max(length, first->second.length));
+  bool unmapped = true;
+  for (auto view = first; view != last; ++view) {
+    unmapped = UnmapViewOfFile(view->first) && unmapped;
+  }
+  table.views.erase(first, last);
+  return unmapped;
 }
 
-bool RemapFileView([[maybe_unused]] FileMappingHandle handle, [[maybe_unused]] void* address,
-                   [[maybe_unused]] size_t length, [[maybe_unused]] PageAccess access,
-                   [[maybe_unused]] size_t file_offset) {
-  // The guest views each replace one placeholder whole; replacing some of their pages would
-  // need the view unmapped and its placeholder split around them, which is not done yet.
-  return false;
+bool RemapFileView(FileMappingHandle handle, void* address, size_t length, PageAccess access,
+                   size_t file_offset) {
+  const size_t page = GetPageSize();
+  if (!address || !length || reinterpret_cast<uintptr_t>(address) % page || file_offset % page ||
+      length % page) {
+    return false;
+  }
+  u8* const start = static_cast<u8*>(address);
+  ViewTable& table = GetViewTable();
+  const std::scoped_lock lock(table.mutex);
+  // Pages remapped once have a view of their own, so only the first time splits one.
+  if (!SplitView(table, start) || !SplitView(table, start + length)) {
+    return false;
+  }
+  const auto first = table.views.find(start);
+  const auto last = table.views.lower_bound(start + length);
+  if (first == table.views.end()) {
+    return false;
+  }
+  const DWORD protect = first->second.protect;
+  size_t parts = 0;
+  size_t covered = 0;
+  for (auto view = first; view != last; ++view) {
+    ++parts;
+    covered += view->second.length;
+  }
+  if (covered != length) {
+    return false;
+  }
+  for (auto view = first; view != last; ++view) {
+    if (!UnmapViewOfFileEx(view->first, MEM_PRESERVE_PLACEHOLDER)) {
+      REXSYS_ERROR("Unmapping part of a file view failed (error {})", GetLastError());
+      return false;
+    }
+  }
+  if ((parts > 1 && !VirtualFree(start, length, MEM_RELEASE | MEM_COALESCE_PLACEHOLDERS)) ||
+      ReplacePlaceholder(handle, start, length, protect, file_offset) != start) {
+    REXSYS_ERROR("Replacing part of a file view failed (error {})", GetLastError());
+    return false;
+  }
+  table.views.erase(first, last);
+  table.views[start] = {length, handle, file_offset, protect};
+
+  // Pages of the mapping that are not committed have no protection to set.
+  const DWORD wanted = ToWin32ProtectFlags(access);
+  for (u8* at = start; wanted != protect && at < start + length;) {
+    MEMORY_BASIC_INFORMATION info;
+    DWORD old_protect = 0;
+    if (!VirtualQuery(at, &info, sizeof(info)) ||
+        (info.State == MEM_COMMIT &&
+         !VirtualProtect(at, info.RegionSize, wanted, &old_protect))) {
+      return false;
+    }
+    at += info.RegionSize;
+  }
+  return true;
 }
 
 }  // namespace memory

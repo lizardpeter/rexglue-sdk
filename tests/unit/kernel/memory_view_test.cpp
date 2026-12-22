@@ -441,12 +441,7 @@ REX_TEST_CASE("DoubleMapPages makes a source page reachable at the target until 
   stack_host[0] = 0x33;
   stack_host[0x1000] = 0x44;
 
-  // Through RemapFileView on POSIX; Windows has no partial view replacement yet.
-  const bool aliased = memory.DoubleMapPages(window, stack, 2);
-#if REX_PLATFORM_WIN32
-  CHECK_FALSE(aliased);
-#else
-  REQUIRE(aliased);
+  REQUIRE(memory.DoubleMapPages(window, stack, 2));
   CHECK(window_host[0] == 0x33);
   CHECK(window_host[0x1000] == 0x44);
   window_host[8] = 0x55;  // a write through the window lands in the source
@@ -460,7 +455,6 @@ REX_TEST_CASE("DoubleMapPages makes a source page reachable at the target until 
   CHECK(window_host[8] != 0x55);
   CHECK(stack_host[8] == 0x55);
   CHECK(low->QueryRangeAccess(window, window + 0x1FFF) == rex::memory::PageAccess::kReadWrite);
-#endif
   CHECK_FALSE(memory.DoubleMapPages(window + 1, stack, 1));
   CHECK_FALSE(memory.DoubleMapPages(window, stack, 0));
   CHECK(low->Release(window));

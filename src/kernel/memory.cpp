@@ -520,15 +520,25 @@ bool GuestAddressSpace::UnmapDoubleMappedPages(u32 target, u32 page_count) {
   if (!ViewFileOffset(target_host - virtual_membase_, length, offset)) {
     return false;
   }
-  for (u32 page = 0; page < page_count; ++page) {
+  const auto access_of = [&](u32 page) {
     const u32 address = target + page * kDoubleMapPageSize;
-    // The page's own bytes, with the access the heap records for it (none if only reserved).
+    return heap->QueryRangeAccess(address, address + kDoubleMapPageSize - 1);
+  };
+  for (u32 page = 0; page < page_count;) {
+    // The pages' own bytes, with the access the heap records for them (none if only reserved).
+    // Pages of one access go together: the host replaces them in one step.
+    const rex::memory::PageAccess access = access_of(page);
+    u32 end = page + 1;
+    while (end < page_count && access_of(end) == access) {
+      ++end;
+    }
     if (!rex::memory::RemapFileView(
-            mapping_, target_host + page * kDoubleMapPageSize, kDoubleMapPageSize,
-            heap->QueryRangeAccess(address, address + kDoubleMapPageSize - 1),
+            mapping_, target_host + page * kDoubleMapPageSize,
+            static_cast<size_t>(end - page) * kDoubleMapPageSize, access,
             static_cast<size_t>(offset + page * kDoubleMapPageSize))) {
       return false;
     }
+    page = end;
   }
   return true;
 }
