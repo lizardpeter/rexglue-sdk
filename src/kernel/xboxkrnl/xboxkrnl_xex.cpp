@@ -276,6 +276,29 @@ u32 XexLoadImageHeaders_entry(u32 name_address, MappedVoid headers, u32 size) {
   return VerifyXexHeaders(buffer, headers_size, headers.GetGuestAddress());
 }
 
+/**
+ * XexVerifyImageHeaders: checks headers already read from an image. XAM's loader asks only before
+ * it replaces the running title, which this runtime cannot do: the other executable has no
+ * recompiled code. So valid headers are refused too, and XAM takes its own path for a title that
+ * will not start. Reporting success left the console waiting for a launch that never came.
+ *
+ * @return X_STATUS_NOT_SUPPORTED for a valid image, or why it is not one.
+ */
+u32 XexVerifyImageHeaders_entry(MappedVoid headers, u32 size) {
+  constexpr u32 kBufferTooSmall = 0xC0000023, kInvalidImage = 0xC000007B, kPage = 0x800;
+  if (!headers)
+    return X_STATUS_INVALID_PARAMETER;
+  if (size < kPage)
+    return kBufferTooSmall;
+  const u8* buffer = headers.As<u8*>();
+  if (std::memcmp(buffer, "XEX2", 4) != 0)
+    return kInvalidImage;
+  REXKRNL_ERROR(
+      "XexVerifyImageHeaders: another title was launched, and only the one this program was "
+      "built from can run");
+  return X_STATUS_NOT_SUPPORTED;
+}
+
 u32 KeGetCurrentProcessType_entry();
 
 namespace {
@@ -311,6 +334,7 @@ REX_EXPORT(__imp__XexGetProcedureAddress, rex::kernel::xboxkrnl::XexGetProcedure
 REX_EXPORT(__imp__ExRegisterTitleTerminateNotification,
            rex::kernel::xboxkrnl::ExRegisterTitleTerminateNotification_entry)
 REX_EXPORT(__imp__XexLoadImageHeaders, rex::kernel::xboxkrnl::XexLoadImageHeaders_entry)
+REX_EXPORT(__imp__XexVerifyImageHeaders, rex::kernel::xboxkrnl::XexVerifyImageHeaders_entry)
 
 REX_EXPORT_STUB(__imp__XexLoadExecutable);
 REX_EXPORT_STUB(__imp__XexLoadImageFromMemory);
@@ -319,7 +343,6 @@ REX_EXPORT_STUB(__imp__XexRegisterPatchDescriptor);
 REX_EXPORT_STUB(__imp__XexSendDeferredNotifications);
 REX_EXPORT_STUB(__imp__XexStartExecutable);
 REX_EXPORT_STUB(__imp__XexUnloadTitleModules);
-REX_EXPORT_STUB(__imp__XexVerifyImageHeaders);
 REX_EXPORT_STUB(__imp__XexGetModuleImportVersions);
 REX_EXPORT_STUB(__imp__XexActivationGetNonce);
 REX_EXPORT_STUB(__imp__XexActivationSetLicense);

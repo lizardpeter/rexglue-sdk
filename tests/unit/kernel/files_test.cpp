@@ -3006,6 +3006,18 @@ REX_TEST_CASE("metro_io_runtime: XexLoadImageHeaders reads and checks XEX2 heade
   });
 }
 
+REX_TEST_CASE("metro_io_runtime: launching another title is refused, not reported as done",
+              "[kernel][xex][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 headers = c.Alloc(0x1000);
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x1000}) == 0xC000007Bu);
+    c.Store32(headers, 0x58455832);  // XEX2
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x7FF}) == 0xC0000023u);
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x1000}) == 0xC00000BBu);
+  });
+}
+
 // An original 17559 XEX, staged locally only (METRO_ORIGINAL_XEX names one, such as dash.xex from
 // the system update): its headers verify under the system key and the security info offset
 // becomes the buffer address of the security info.
