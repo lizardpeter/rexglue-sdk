@@ -532,10 +532,9 @@ bool GuestAddressSpace::UnmapDoubleMappedPages(u32 target, u32 page_count) {
     while (end < page_count && access_of(end) == access) {
       ++end;
     }
-    if (!rex::memory::RemapFileView(
-            mapping_, target_host + page * kDoubleMapPageSize,
-            static_cast<size_t>(end - page) * kDoubleMapPageSize, access,
-            static_cast<size_t>(offset + page * kDoubleMapPageSize))) {
+    if (!rex::memory::RemapFileView(mapping_, target_host + page * kDoubleMapPageSize,
+                                    static_cast<size_t>(end - page) * kDoubleMapPageSize, access,
+                                    static_cast<size_t>(offset + page * kDoubleMapPageSize))) {
       return false;
     }
     page = end;
@@ -863,9 +862,10 @@ bool GuestAddressSpace::InitializeFunctionTable(u32 code_base, u32 code_size,
   if (slot_count == 0) {
     REXSYS_FAIL(false, "Empty function table for code {:08X}", code_base);
   }
-  REXSYS_DEBUG("Initializing function table of {} slots for code {:08X}-{:08X} (+{:08X} thunk "
-               "reserve)",
-               slot_count, code_base, code_base + code_size, kThunkReserveSize);
+  REXSYS_DEBUG(
+      "Initializing function table of {} slots for code {:08X}-{:08X} (+{:08X} thunk "
+      "reserve)",
+      slot_count, code_base, code_base + code_size, kThunkReserveSize);
 
   std::lock_guard lock(function_tables_mutex_);
   for (const auto& entry : function_tables_) {

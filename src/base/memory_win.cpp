@@ -357,7 +357,7 @@ class OtherThreadsHeld {
   OtherThreadsHeld() {
     threads_.reserve(kMaximumThreads);
     using NtGetNextThreadFunction = LONG(NTAPI*)(HANDLE process, HANDLE thread, ACCESS_MASK access,
-                                                 ULONG attributes, ULONG flags, HANDLE* next);
+                                                 ULONG attributes, ULONG flags, HANDLE * next);
     static const auto kNextThread = reinterpret_cast<NtGetNextThreadFunction>(
         GetProcAddress(GetModuleHandleW(L"ntdll.dll"), "NtGetNextThread"));
     if (!kNextThread) {
@@ -368,10 +368,10 @@ class OtherThreadsHeld {
       found = false;
       HANDLE previous = nullptr;
       HANDLE thread = nullptr;
-      while (kNextThread(GetCurrentProcess(), previous,
-                         THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT |
-                             THREAD_QUERY_LIMITED_INFORMATION,
-                         0, 0, &thread) >= 0) {
+      while (
+          kNextThread(GetCurrentProcess(), previous,
+                      THREAD_SUSPEND_RESUME | THREAD_GET_CONTEXT | THREAD_QUERY_LIMITED_INFORMATION,
+                      0, 0, &thread) >= 0) {
         if (previous) {
           CloseHandle(previous);
         }
@@ -498,26 +498,24 @@ bool SplitView(ViewTable& table, u8* edge) {
       }
       read = ReadProtections(base, whole, protections);
       if (read) {
-        replaced =
-            UnmapViewOfFileEx(base, MEM_PRESERVE_PLACEHOLDER) &&
-            VirtualFree(base, first.length, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
-            ReplacePlaceholder(first.handle, base, first.length, first.protect,
-                               first.file_offset) == base &&
-            ReplacePlaceholder(second.handle, edge, second.length, second.protect,
-                               second.file_offset) == edge;
+        replaced = UnmapViewOfFileEx(base, MEM_PRESERVE_PLACEHOLDER) &&
+                   VirtualFree(base, first.length, MEM_RELEASE | MEM_PRESERVE_PLACEHOLDER) &&
+                   ReplacePlaceholder(first.handle, base, first.length, first.protect,
+                                      first.file_offset) == base &&
+                   ReplacePlaceholder(second.handle, edge, second.length, second.protect,
+                                      second.file_offset) == edge;
         for (const ProtectedRange& range : protections) {
           DWORD old_protect = 0;
           u8* const start = static_cast<u8*>(range.address);
           u8* const end = start + range.length;
           if (start < edge && end > edge) {
-            replaced = replaced &&
-                       VirtualProtect(start, static_cast<size_t>(edge - start), range.protect,
-                                      &old_protect) &&
-                       VirtualProtect(edge, static_cast<size_t>(end - edge), range.protect,
-                                      &old_protect);
-          } else {
             replaced =
-                replaced && VirtualProtect(start, range.length, range.protect, &old_protect);
+                replaced &&
+                VirtualProtect(start, static_cast<size_t>(edge - start), range.protect,
+                               &old_protect) &&
+                VirtualProtect(edge, static_cast<size_t>(end - edge), range.protect, &old_protect);
+          } else {
+            replaced = replaced && VirtualProtect(start, range.length, range.protect, &old_protect);
           }
         }
         error = GetLastError();
@@ -525,8 +523,7 @@ bool SplitView(ViewTable& table, u8* edge) {
     }
     if (read) {
       if (!replaced) {
-        REXSYS_ERROR("Splitting a {} byte file view failed (error {})", whole.length,
-                     error);
+        REXSYS_ERROR("Splitting a {} byte file view failed (error {})", whole.length, error);
         return false;
       }
       break;
@@ -633,8 +630,7 @@ bool RemapFileView(FileMappingHandle handle, void* address, size_t length, PageA
     MEMORY_BASIC_INFORMATION info;
     DWORD old_protect = 0;
     if (!VirtualQuery(at, &info, sizeof(info)) ||
-        (info.State == MEM_COMMIT &&
-         !VirtualProtect(at, info.RegionSize, wanted, &old_protect))) {
+        (info.State == MEM_COMMIT && !VirtualProtect(at, info.RegionSize, wanted, &old_protect))) {
       return false;
     }
     at += info.RegionSize;
