@@ -845,23 +845,40 @@ void XeCryptBnQwBeSigFormat_entry(MappedVoid sig, MappedVoid hash, MappedVoid sa
 constexpr u32 kSigDigits = 0x20;
 
 /**
- * Signs the formatted block of a SHA1 hash and a 10 byte salt with an RSA private key.
+ * Prepares the formatted block of a SHA1 hash and a 10 byte salt for signing (retail 801117A0).
+ * Verification raises the signature with Montgomery products alone, which divides by the radix
+ * R = 2^2048 once per product, so the block is multiplied by R^(e-1) here. The caller then applies
+ * the private key (XeCryptBnQwNeRsaPrvCrypt); this routine does not.
  *
- * @param sig Receives the 256 byte signature, left untouched on failure.
+ * @param sig Receives the 256 byte block to sign.
  * @param hash The 20 byte SHA1 hash.
  * @param salt The 10 byte salt.
- * @param rsa The private key, a header followed by the modulus and the CRT numbers.
- * @return 1 on success, 0 when the key is not 32 quadwords or the private operation fails.
+ * @param rsa The key, a header followed by the modulus.
+ * @return 1 on success, 0 when the key is not 32 quadwords with an exponent of 3 or 65537 or the
+ * block is not below the modulus.
  */
 u32 XeCryptBnQwBeSigCreate_entry(MappedVoid sig, MappedVoid hash, MappedVoid salt,
                                  GuestPtrT<XECRYPT_RSA> rsa) {
-  if (rsa->size != kSigDigits) {
+  const u32 exponent = rsa->public_exponent;
+  if (rsa->size != kSigDigits || (exponent != 3 && exponent != 0x10001)) {
     return 0;
   }
-  EXCRYPT_SIG block;
-  ExCryptBnQwBeSigFormat(&block, hash.As<const u8*>(), salt.As<const u8*>());
-  return XeCryptBnQwNeRsaPrvCrypt_entry(MappedU64::FromHost(reinterpret_cast<be_u64*>(&block)),
-                                        MappedU64::FromHost(sig.As<be_u64*>()), rsa);
+  EXCRYPT_SIG formatted;
+  ExCryptBnQwBeSigFormat(&formatted, hash.As<const u8*>(), salt.As<const u8*>());
+  std::array<be_u64, kSigDigits> words{};
+  std::memcpy(words.data(), &formatted, sizeof(words));
+  const Number block = LoadNumber(words.data(), kSigDigits);
+  const Number modulus = LoadNumber(reinterpret_cast<const be_u64*>(&rsa[1]), kSigDigits);
+  if (!(modulus[0] & 1) || CompareNumbers(block, modulus) >= 0) {
+    return 0;
+  }
+  const Montgomery context(modulus);
+  Number two(kSigDigits, 0);
+  two[0] = 2;
+  const Number radix_power{u64{exponent - 1} << 11};
+  StoreNumber(context.MultiplyModulo(context.Power(two, radix_power), block),
+              sig.As<be_u64*>());
+  return 1;
 }
 
 /**
