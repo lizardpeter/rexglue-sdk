@@ -2920,6 +2920,36 @@ REX_TEST_CASE("metro_io_runtime: XeKeysVerifyRSASignature checks the system mani
   });
 }
 
+REX_TEST_CASE("metro_io_runtime: XeKeysVerifyRSASignature checks Live content with key 1",
+              "[kernel][crypt][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    // The XSigner signature of an Epix page epix.xbox.com served in December 2026
+    // (DashGamesMP-London.xml, at +0x30 of its header) and the hash it signs.
+    constexpr u32 hash_words[]={
+    0x4D2A0F8Du, 0xB064F9EEu, 0xE3B0DAC2u, 0x7702BEA6u, 0x260B7EC1u
+    };
+    constexpr u32 signature_words[]={
+    0x8CE9BB63u, 0x8459EEEDu, 0x8C90A979u, 0x6F145BD0u, 0x462B7F77u, 0x3AC039C0u, 0xF8BD6EB1u, 0xECCA8C55u,
+    0x30C11375u, 0xD5259C7Au, 0x99501551u, 0xD1833136u, 0x3F5C1F75u, 0x04F7C4D9u, 0xA25E46E0u, 0x642661B5u,
+    0x381C4158u, 0xFE960474u, 0x10722521u, 0x0489AE10u, 0x2352FE2Bu, 0x2C2A513Cu, 0x112C96F3u, 0xAE99EBECu,
+    0xB1A3F7A7u, 0x0BB1BD3Cu, 0x3E4D6CD5u, 0x6BB4FED8u, 0x633B3DB7u, 0x3FB7FE74u, 0x302A7DFBu, 0xBDFBAA6Au,
+    0xC1ED170Cu, 0x6ABEE50Du, 0xF11519E3u, 0x2A019CE3u, 0xC32A1CE5u, 0x880D14C5u, 0x4DD0AC52u, 0xA3B44E74u,
+    0x105622E7u, 0x3F6E9FF4u, 0x7D1D66EBu, 0x26C7258Cu, 0xCF729144u, 0xE11127EDu, 0x8768C39Cu, 0x6CCEF3CCu,
+    0x8A2DE495u, 0xF84B92AFu, 0x20693CE8u, 0x0E324C75u, 0x565A777Au, 0xF634F459u, 0x93B8ECD2u, 0x232B1F5Fu,
+    0x8FA2F6C1u, 0xA6023E9Au, 0x9E2A574Eu, 0x3E0A1CCAu, 0xD8F5C310u, 0x277DBE1Fu, 0x9EAA0500u, 0x3CFBBD12u
+    };
+    const u32 hash=c.Alloc(20),signature=c.Alloc(0x100);
+    for (u32 i=0;i<5;++i) c.Store32(hash+i*4,hash_words[i]);
+    for (u32 i=0;i<64;++i) c.Store32(signature+i*4,signature_words[i]);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{1,hash,signature})==1);
+    for (u32 index : {0u,2u,3u,4u})
+      CHECK(c.Kernel("XeKeysVerifyRSASignature",{index,hash,signature})==0);
+    c.Store32(hash,hash_words[0]^1);
+    CHECK(c.Kernel("XeKeysVerifyRSASignature",{1,hash,signature})==0);
+  });
+}
+
 REX_TEST_CASE("metro_io_runtime: the kernel reports the 17559 version and its base",
               "[kernel][metro_io_runtime]") {
   KernelFixture fixture;
