@@ -108,6 +108,12 @@ u32 KernelThread::GetProcessAddress() const {
                                         : StateOf(*runtime_).GetProcessInfoBlockAddress();
 }
 
+u32 KernelThread::GetProcessType() const {
+  const u32 process = GetProcessAddress();
+  return process ? GetAddressSpace()->TranslateVirtual<const X_KPROCESS*>(process)->process_type
+                 : kXProcTypeUser;
+}
+
 thread_local KernelThread* current_thread_tls = nullptr;
 
 namespace {
@@ -387,7 +393,8 @@ X_STATUS KernelThread::Create() {
     std::lock_guard lock(stop_mutex_);
     thread_state_ = std::make_unique<kernel::ThreadState>(thread_id_, stack_base_, pcr_address_,
                                                           GetAddressSpace(), runtime_);
-    if (stop_requested_ || (IsGuestThread() && StateOf(*runtime_).IsTerminatingTitle())) {
+    if (stop_requested_ ||
+        (IsGuestThread() && StateOf(*runtime_).IsTerminatingThreadsOf(GetProcessType()))) {
       thread_state_->RequestStop();
     }
   }
@@ -548,7 +555,7 @@ void KernelThread::Exit(int exit_code) {
 
 void KernelThread::Finish(int exit_code) {
   thread_state_->ClearStop();
-  if (!host_fn_ && !StateOf(*runtime_).IsTerminatingTitle()) {
+  if (!host_fn_ && !StateOf(*runtime_).IsTerminatingThreadsOf(GetProcessType())) {
     try {
       CallThreadNotifyRoutines(false);
     } catch (const rex::ThreadStop& stop) {

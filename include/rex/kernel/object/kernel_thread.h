@@ -175,6 +175,9 @@ class REX_KERNEL_API KernelThread : public ICallingThread, public rex::NonCopyab
 
   bool IsGuestThread() const { return guest_thread_; }
 
+  /** Returns the type of the process the thread belongs to, one of the kXProcType values. */
+  u32 GetProcessType() const;
+
   bool IsMainThread() const override { return main_thread_; }
 
   bool IsRunning() const { return running_; }

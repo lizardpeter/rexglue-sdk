@@ -43,6 +43,16 @@ void TerminateRoutine(PPCContext& ctx, u8*) {
   ctx.r3.u64 = 0;
 }
 
+std::atomic<bool> g_title_running{false};
+std::atomic<bool> g_system_running{false};
+std::vector<std::pair<bool, bool>> g_seen;
+
+void ObservingTerminateRoutine(PPCContext& ctx, u8*) {
+  std::lock_guard lock(g_mutex);
+  g_seen.emplace_back(g_title_running.load(), g_system_running.load());
+  ctx.r3.u64 = 0;
+}
+
 std::atomic<bool> g_slow_routine_done{false};
 
 void SlowTerminateRoutine(PPCContext& ctx, u8*) {
@@ -133,6 +143,47 @@ REX_TEST_CASE("terminate notifications run by priority with their registration",
   StateOf(fixture.GetRuntime()).TerminateTitle();
   std::lock_guard lock(g_mutex);
   CHECK(g_registrations == expected);
+}
+
+REX_TEST_CASE("terminate notifications below the kernel's own run after the title's threads ended",
+              "[kernel][notify]") {
+  Reset();
+  g_title_running = false;
+  g_system_running = false;
+  g_seen.clear();
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 routine = StateOf(c.GetRuntime())
+                            .GetFunctionDispatcher()
+                            ->AllocateThunk(&ObservingTerminateRoutine, 0);
+    Registration(c, routine, 0x7C800000);
+    Registration(c, routine, 0x6EF00000);
+    Registration(c, routine, 0x81000000);
+    const auto wait = [&c](std::atomic<bool>& running, u32 flags) {
+      const u32 event_ptr = c.Alloc(4);
+      CHECK(c.Kernel("NtCreateEvent", {event_ptr, 0, 0, 0}) == 0);
+      const u32 event = c.Load32(event_ptr);
+      c.Spawn(
+          [event, &running](Caller& o) {
+            running = true;
+            rex::ScopeGuard done([&running] { running = false; });
+            o.Kernel("NtWaitForSingleObjectEx", {event, 1, 0, 0});
+          },
+          flags);
+      for (int i = 0; i < 200 && !running; ++i) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(5));
+      }
+      CHECK(running.load());
+    };
+    wait(g_title_running, 0);
+    wait(g_system_running, 2);
+  });
+  StateOf(fixture.GetRuntime()).TerminateTitle();
+  {
+    std::lock_guard lock(g_mutex);
+    CHECK(g_seen == std::vector<std::pair<bool, bool>>{{true, true}, {false, true}, {false, true}});
+  }
+  CHECK(!g_system_running.load());
 }
 
 REX_TEST_CASE("a terminate notification blocked in host code is joined after the terminate timeout",

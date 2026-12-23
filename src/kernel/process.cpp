@@ -159,6 +159,7 @@ void kernel::TitleState::DestroySubsystems() {
     terminate_registrations_.clear();
   }
   terminating_title_.store(false, std::memory_order_release);
+  stopping_title_threads_.store(false, std::memory_order_release);
   terminate_claimed_.store(false, std::memory_order_release);
 }
 
@@ -254,16 +255,29 @@ void kernel::TitleState::RemoveTitleTerminateNotification(u32 registration) {
   std::erase(terminate_registrations_, registration);
 }
 
-bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::milliseconds timeout) {
+bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::milliseconds timeout,
+                                                        bool threads_stopped) {
+  // The kernel is on the same list: at this priority its own entry ends the title's threads (17559
+  // 80170684, routine 80075000). What is above it runs beside them, and what is below it takes
+  // their memory, such as XAM's 81696420 at 0x81000000.
+  constexpr i32 kStopThreadsPriority = 0x6F000000;
+  auto* memory = memory_.get();
   std::vector<u32> registrations;
   {
     std::lock_guard lock(terminate_mutex_);
-    registrations = std::exchange(terminate_registrations_, {});
+    std::vector<u32> later;
+    for (const u32 registration : terminate_registrations_) {
+      const bool before =
+          static_cast<i32>(static_cast<u32>(
+              memory->TranslateVirtual<X_EX_TITLE_TERMINATE_REGISTRATION*>(registration)
+                  ->priority)) > kStopThreadsPriority;
+      (before || threads_stopped ? registrations : later).push_back(registration);
+    }
+    terminate_registrations_ = std::move(later);
   }
   if (registrations.empty() || !dispatcher_ || !dispatcher_->IsRunning()) {
     return false;
   }
-  auto* memory = memory_.get();
   std::ranges::stable_sort(registrations, std::greater<>{}, [memory](u32 registration) {
     return static_cast<i32>(static_cast<u32>(
         memory->TranslateVirtual<X_EX_TITLE_TERMINATE_REGISTRATION*>(registration)->priority));
@@ -376,7 +390,11 @@ void kernel::TitleState::TerminateTitle() {
   }
 
   const auto timeout = std::chrono::milliseconds(GetRuntimeSettings().terminate_timeout_ms.Get());
-  const bool notification_overran = RunTitleTerminateNotifications(timeout);
+  bool notification_overran = RunTitleTerminateNotifications(timeout, false);
+  if (!notification_overran) {
+    StopGuestThreads(timeout, false, /*title_only=*/true);
+    notification_overran = RunTitleTerminateNotifications(timeout, true);
+  }
   StopGuestThreads(timeout, notification_overran);
 
   if (KernelThread::IsInThread()) {
@@ -385,14 +403,18 @@ void kernel::TitleState::TerminateTitle() {
 }
 
 void kernel::TitleState::StopGuestThreads(std::chrono::milliseconds timeout,
-                                          bool include_dispatch) {
-  terminating_title_.store(true, std::memory_order_release);
+                                          bool include_dispatch, bool title_only) {
+  (title_only ? stopping_title_threads_ : terminating_title_)
+      .store(true, std::memory_order_release);
   if (!thread_registry_) {
     return;
   }
 
   std::vector<ThreadPin> target_threads;
   for (ThreadPin& thread : thread_registry_->All()) {
+    if (title_only && thread->GetProcessType() != kXProcTypeUser) {
+      continue;
+    }
     if (!KernelThread::IsInThread(thread.GetThread()) && thread->IsGuestThread()) {
       target_threads.push_back(std::move(thread));
     }
@@ -408,7 +430,7 @@ void kernel::TitleState::StopGuestThreads(std::chrono::milliseconds timeout,
     thread->RequestStop();
     while (thread->GetSuspendCount() > 0 && thread->Resume() == X_STATUS_SUCCESS) {}
   }
-  if (xam_) {
+  if (xam_ && !title_only) {
     xam_->ShutdownSockets();
   }
 

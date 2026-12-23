@@ -373,6 +373,18 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   bool IsTerminatingTitle() const { return terminating_title_.load(std::memory_order_acquire); }
 
   /**
+   * Reports whether termination has reached a thread. The title's own threads end first; the system
+   * process's threads go on until the last terminate notifications have run.
+   *
+   * @param process_type The process type of the thread.
+   * @return True when a thread of this type must not start or go on.
+   */
+  bool IsTerminatingThreadsOf(u32 process_type) const {
+    return IsTerminatingTitle() || (process_type == kXProcTypeUser &&
+                                    stopping_title_threads_.load(std::memory_order_acquire));
+  }
+
+  /**
    * Registers a title terminate notification.
    *
    * @param registration Address of the title's EX_TITLE_TERMINATE_REGISTRATION.
@@ -469,7 +481,8 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   [[nodiscard]] Result<void> CreateSubsystems();
   void DestroySubsystems();
 
-  void StopGuestThreads(std::chrono::milliseconds timeout, bool include_dispatch = false);
+  void StopGuestThreads(std::chrono::milliseconds timeout, bool include_dispatch = false,
+                        bool title_only = false);
 
   void StopThreads();
   static u32 GraphicsReadThunk(void* context, u32 address);
@@ -488,12 +501,14 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   void LoadAchievements();
 
   /**
-   * Reports whether a terminate notification runs past the timeout.
+   * Runs the terminate notifications and reports whether one runs past the timeout.
    *
    * @param timeout The longest wait.
+   * @param threads_stopped False runs those that come before the title's threads are ended and
+   *                        keeps the others, true runs the others.
    * @return True when one runs past it.
    */
-  bool RunTitleTerminateNotifications(std::chrono::milliseconds timeout);
+  bool RunTitleTerminateNotifications(std::chrono::milliseconds timeout, bool threads_stopped);
 
   std::mutex title_exit_mutex_;
   rex::MoveOnlyFunction<void(TitleExitReason)> title_exit_callback_;
@@ -541,6 +556,7 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   std::unique_ptr<kernel::WorkspaceHeap> workspace_;
   u32 kernel_guest_globals_ = 0;
   std::atomic<bool> terminating_title_{false};
+  std::atomic<bool> stopping_title_threads_{false};
   std::atomic<bool> terminate_claimed_{false};
   rex::platform::RankedMutex terminate_mutex_{rex::platform::LockRank::kLeaf};
   std::vector<u32> terminate_registrations_;

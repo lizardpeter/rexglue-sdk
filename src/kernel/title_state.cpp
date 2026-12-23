@@ -478,6 +478,7 @@ void TitleState::Shutdown() {
   memory_.reset();
   setup_complete_ = false;
   terminating_title_.store(false, std::memory_order_release);
+  stopping_title_threads_.store(false, std::memory_order_release);
   terminate_claimed_.store(false, std::memory_order_release);
   {
     std::lock_guard lock(title_exit_mutex_);

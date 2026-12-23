@@ -114,7 +114,8 @@ Result<X_HANDLE> ThreadRegistry::Launch(std::unique_ptr<KernelThread> thread) {
   bool published = false;
   {
     std::unique_lock lock(mutex_);
-    if (!raw->IsGuestThread() || !StateOf(runtime_).IsTerminatingTitle()) {
+    if (!raw->IsGuestThread() ||
+        !StateOf(runtime_).IsTerminatingThreadsOf(raw->GetProcessType())) {
       threads_.emplace(raw->GetThreadID(), std::move(thread));
       published = true;
     }
