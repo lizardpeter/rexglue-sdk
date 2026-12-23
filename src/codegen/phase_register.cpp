@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <format>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <vector>
@@ -569,6 +570,77 @@ void DetectMillicodeRuns(const BinaryView& binary, AnalysisState& state) {
   }
 }
 
+/** A word of a runtime library routine; the bits outside the mask differ from image to image. */
+struct LibraryWord {
+  u32 value;
+  u32 mask = 0xFFFFFFFF;
+};
+
+// The start of setjmp in Microsoft's Xbox 360 C runtime. It loads the pointer to the unwinder's
+// hook, whose address is the only part that differs, and then stores f14.
+constexpr LibraryWord kSetjmpWords[] = {
+    {0x3C800000, 0xFFFF0000},  // lis r4, hook@ha
+    {0x80040000, 0xFFFF0000},  // lwz r0, hook@l(r4)
+    {0x2C000000},              // cmpwi r0, 0
+    {0x7C0903A6},              // mtctr r0
+    {0x4C820420},              // bnectr
+    {0x7C0802A6},              // mflr r0
+    {0x7C800026},              // mfcr r4
+    {0xD9C30000},              // stfd f14, 0(r3)
+};
+constexpr LibraryWord kLongjmpWords[] = {
+    {0x7C0802A6},  // mflr r0
+    {0x9421FFB0},  // stwu r1, -0x50(r1)
+    {0x90010008},  // stw r0, 8(r1)
+    {0x7C862378},  // mr r6, r4
+    {0x2C040000},  // cmpwi r4, 0
+    {0x80030138},  // lwz r0, 0x138(r3)
+    {0x2C800000},  // cmpwi cr1, r0, 0
+    {0x7C671B78},  // mr r7, r3
+};
+
+bool StartsWith(std::span<const u8> code, std::span<const LibraryWord> words) {
+  if (code.size() < words.size() * kWordBytes)
+    return false;
+  for (const LibraryWord& word : words) {
+    if ((memory::load<be_u32>(code.data()) & word.mask) != word.value)
+      return false;
+    code = code.subspan(kWordBytes);
+  }
+  return true;
+}
+
+/**
+ * Finds the setjmp and longjmp of the C runtime linked into the image, unless the config names one
+ * of them. Translated as ordinary functions they save and restore the registers but cannot move
+ * the host's position, so longjmp returns to its caller. An image has both or neither, and only
+ * one of each counts as found.
+ */
+void DetectJumpRoutines(const BinaryView& binary, RecompilerConfig& config) {
+  if (config.setjmp_address != 0 || config.longjmp_address != 0)
+    return;
+  std::vector<u32> setjmps, longjmps;
+  for (const auto& section : binary.GetSections()) {
+    if (!section.executable || !section.data)
+      continue;
+    const std::span<const u8> code(section.data, section.size);
+    for (u32 offset = 0; offset + kWordBytes <= section.size; offset += kWordBytes) {
+      if (StartsWith(code.subspan(offset), kSetjmpWords))
+        setjmps.push_back(section.base_address + offset);
+      else if (StartsWith(code.subspan(offset), kLongjmpWords))
+        longjmps.push_back(section.base_address + offset);
+    }
+  }
+  if (setjmps.size() == 1 && longjmps.size() == 1) {
+    config.setjmp_address = setjmps[0];
+    config.longjmp_address = longjmps[0];
+    REXCG_INFO("Found setjmp at 0x{:08X} and longjmp at 0x{:08X}", setjmps[0], longjmps[0]);
+  } else if (!setjmps.empty() || !longjmps.empty()) {
+    REXCG_WARN("Found {} setjmp and {} longjmp routines; name them in the config", setjmps.size(),
+               longjmps.size());
+  }
+}
+
 /**
  * Finds the restore helper that undoes a save helper call.
  *
@@ -614,6 +686,7 @@ u32 FindRestoreHelper(const AnalysisState& state, const MillicodeEntry& entry) {
   }
 
   DetectMillicodeRuns(binary, state);
+  DetectJumpRoutines(binary, config);
 
   {
     size_t import_count = 0;

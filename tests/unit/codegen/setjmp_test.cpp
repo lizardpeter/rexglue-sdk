@@ -82,3 +82,30 @@ REX_TEST_CASE("A setjmp call in a function that keeps registers in ctx copies no
   CHECK(body.find("ctx.r31 = r31;") == std::string::npos);
   CHECK(body.find("r31 = ctx.r31;") == std::string::npos);
 }
+
+REX_TEST_CASE("The C runtime's setjmp and longjmp are found by their code", "[codegen][setjmp]") {
+  // A function that calls both, then the two routines cut after the words that mark them.
+  const std::vector<u32> owner = {BranchLink(0, 4), BranchLink(1, 13), kBlr, 0};
+  const std::vector<u32> setjmp = {0x3C8092A8, 0x8004C378, 0x2C000000, 0x7C0903A6, 0x4C820420,
+                                   0x7C0802A6, 0x7C800026, 0xD9C30000, kBlr};
+  const std::vector<u32> longjmp = {0x7C0802A6, 0x9421FFB0, 0x90010008, 0x7C862378, 0x2C040000,
+                                    0x80030138, 0x2C800000, 0x7C671B78, kBlr};
+  const auto generate = [&](bool with_longjmp) {
+    std::vector<u32> words = owner;
+    words.insert(words.end(), setjmp.begin(), setjmp.end());
+    words.insert(words.end(), longjmp.begin(), longjmp.end());
+    if (!with_longjmp) words[4 + setjmp.size()] = kLiR3Zero;
+    const rex::test::PDataEntry pdata[] = {{Address(0), 3}, {Address(4), 9}, {Address(13), 9}};
+    rex::test::TempFolder folder;
+    const auto result =
+        rex::test::GenerateFromImage(folder, rex::test::BuildCodeImage(words, pdata), "");
+    INFO((result ? std::string() : result.error().message));
+    REQUIRE(result);
+    return rex::test::ReadGeneratedTree(folder.path / "generated" / "entry");
+  };
+  const auto both = generate(true);
+  CHECK(both.find("ppc_setjmp(ctx.r3.u32)") != std::string::npos);
+  CHECK(both.find("ppc_longjmp(ctx.r3.u32, ctx.r4.s32)") != std::string::npos);
+  // One without the other is not taken.
+  CHECK(generate(false).find("ppc_setjmp(ctx.r3.u32)") == std::string::npos);
+}
