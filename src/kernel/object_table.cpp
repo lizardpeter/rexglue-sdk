@@ -54,6 +54,11 @@ bool TypeMatchesHeader(ObjectType type, u32 header_type) {
   }
 }
 
+bool EventKindChanged(const ObjectData& data, u32 header_type) {
+  const auto* event = std::get_if<EventObject>(&data);
+  return event && event->manual_reset != (header_type == kDispatcherManualResetEvent);
+}
+
 std::unique_ptr<KernelObject> MakeGuestObject(u32 address, i32 as_type, X_DISPATCH_HEADER* header,
                                               void* native_ptr) {
   switch (as_type) {
@@ -563,7 +568,8 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
     std::shared_lock table_lock(mutex_);
     if (auto block = block_objects_.find(address); block != block_objects_.end()) {
       if (block->second->owns_guest_block ||
-          TypeMatchesHeader(block->second->GetType(), header->type)) {
+          (TypeMatchesHeader(block->second->GetType(), header->type) &&
+           !EventKindChanged(block->second->data, header->type))) {
         block->second->pins.Pin();
         hit = block->second;
       } else {
@@ -574,6 +580,8 @@ ObjectPin ObjectTable::ResolveObject(u32 address, i32 as_type) {
   if (hit) {
     if (hit->owns_guest_block && hit->reinit_pending.exchange(false)) {
       RebuildHostState(*hit, address, as_type, header, native_ptr);
+    } else if (auto* event = std::get_if<EventObject>(&hit->data)) {
+      event->AdoptHeader();
     }
     return ObjectPin(hit, 0);
   }

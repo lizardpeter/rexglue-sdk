@@ -60,11 +60,30 @@ void EventObject::Query(u32* out_type, u32* out_state) {
 void EventObject::MirrorTo(X_DISPATCH_HEADER* header) {
   std::lock_guard lock(state_mutex_);
   guest_header_ = header;
+  published_ = header != nullptr && header->signal_state != 0;
+}
+
+void EventObject::AdoptHeader() {
+  std::lock_guard lock(state_mutex_);
+  if (guest_header_ == nullptr || !manual_reset) {
+    return;
+  }
+  const bool signaled = guest_header_->signal_state != 0;
+  if (signaled == published_) {
+    return;
+  }
+  published_ = signaled;
+  if (signaled) {
+    event->Set();
+  } else {
+    event->Reset();
+  }
 }
 
 void EventObject::Publish(bool signaled) {
   if (guest_header_ != nullptr && manual_reset) {
     guest_header_->signal_state = signaled ? 1 : 0;
+    published_ = signaled;
   }
 }
 

@@ -111,12 +111,23 @@ struct EventObject : IGuestEvent {
    */
   REX_KERNEL_API void NoteHostSignal();
 
+  /**
+   * Takes over a SignalState that the title wrote itself.
+   *
+   * KeInitializeEvent is inlined in retail code: XAM's tasks (17559 816B99C0) write the header of
+   * their completion event straight into recycled heap memory. The object that an earlier event
+   * left at the address would otherwise still be signaled, and a wait on the new one would end at
+   * once. Only notification events can be told apart, the header of the others is not kept up.
+   */
+  REX_KERNEL_API void AdoptHeader();
+
  private:
   void Publish(bool signaled);
 
   /** Orders the host event and the guest's view of it between threads. */
   std::mutex state_mutex_;
   X_DISPATCH_HEADER* guest_header_ = nullptr;
+  bool published_ = false;  /**< The SignalState last written to or taken from the header. */
 };
 
 }  // namespace rex::kernel

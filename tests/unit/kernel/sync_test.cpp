@@ -845,6 +845,39 @@ REX_TEST_CASE("events: guest KEVENT initialized and lazily created", "[kernel][e
   });
 }
 
+REX_TEST_CASE("events: a title that writes a new event over an old one gets the new state",
+              "[kernel][events]") {
+  KernelFixture fixture;
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 event = c.Alloc(0x10);
+    const auto write = [&](u32 type, u32 state) {  // KeInitializeEvent, inlined
+      c.Store32(event, type << 24);
+      c.Store32(event + 4, state);
+      c.Store32(event + 8, event + 8);
+      c.Store32(event + 12, event + 8);
+    };
+    const auto poll = [&] {
+      return c.Kernel("KeWaitForSingleObject", {event, 0, 0, 0, Poll(c)});
+    };
+    write(0, 0);
+    CHECK(poll() == kTimeout);
+    c.Kernel("KeSetEvent", {event, 1, 0});
+    CHECK(poll() == 0);
+    CHECK(poll() == 0);
+    write(0, 0);
+    CHECK(poll() == kTimeout);
+    write(0, 1);
+    CHECK(poll() == 0);
+    write(1, 0);
+    CHECK(poll() == kTimeout);
+    c.Kernel("KeSetEvent", {event, 1, 0});
+    CHECK(poll() == 0);
+    CHECK(poll() == kTimeout);
+    write(0, 0);
+    CHECK(poll() == kTimeout);
+  });
+}
+
 REX_TEST_CASE("events: a block re-initialized as a semaphore can be waited on",
               "[kernel][events]") {
   KernelFixture fixture;
