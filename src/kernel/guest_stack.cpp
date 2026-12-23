@@ -64,4 +64,19 @@ void FreeGuestStack(GuestAddressSpace& memory, u32 alloc_base) {
   }
 }
 
+std::vector<u32> GuestReturnAddresses(u32 frame, const std::function<std::optional<u32>(u32)>& read,
+                                      size_t limit) {
+  std::vector<u32> found;
+  while (found.size() < limit) {
+    const std::optional<u32> caller = read(frame);
+    // The chain only grows toward the stack base; the outermost frame holds 0.
+    if (!caller || *caller <= frame) break;
+    const std::optional<u32> address = read(*caller - 8);
+    if (!address) break;
+    found.push_back(*address);
+    frame = *caller;
+  }
+  return found;
+}
+
 }  // namespace rex::kernel

@@ -11,6 +11,10 @@
 
 #include "rex_test.h"
 
+#include <map>
+#include <optional>
+#include <vector>
+
 #include <rex/kernel/object/kernel_thread.h>
 
 #include "kernel/guest_stack.h"
@@ -66,4 +70,21 @@ REX_TEST_CASE("A stack's base and limit are page aligned", "[kernel][stack]") {
   CHECK(stack->base - stack->limit == kStackSize);
   CHECK(stack->limit >= stack->alloc_base + rex::kernel::kGuestStackPageSize);
   rex::kernel::FreeGuestStack(memory, stack->alloc_base);
+}
+
+REX_TEST_CASE("Return addresses are read below each caller's frame", "[kernel][stack]") {
+  // Three frames at 1000, 1080 and 1100, and an outermost one that has no caller.
+  std::map<rex::u32, rex::u32> words = {{0x1000, 0x1080}, {0x1080, 0x1100}, {0x1100, 0x1200},
+                                        {0x1200, 0},      {0x1078, 0xA1},   {0x10F8, 0xA2},
+                                        {0x11F8, 0xA3},   {0x1008, 0xBAD},  {0x1088, 0xBAD}};
+  const auto read = [&words](rex::u32 address) -> std::optional<rex::u32> {
+    auto found = words.find(address);
+    return found == words.end() ? std::nullopt : std::optional(found->second);
+  };
+  CHECK(rex::kernel::GuestReturnAddresses(0x1000, read) == std::vector<rex::u32>{0xA1, 0xA2, 0xA3});
+  CHECK(rex::kernel::GuestReturnAddresses(0x1000, read, 2) == std::vector<rex::u32>{0xA1, 0xA2});
+  CHECK(rex::kernel::GuestReturnAddresses(0x5000, read).empty());
+  // A chain that turns back ends the list.
+  words[0x1080] = 0x1000;
+  CHECK(rex::kernel::GuestReturnAddresses(0x1000, read) == std::vector<rex::u32>{0xA1});
 }

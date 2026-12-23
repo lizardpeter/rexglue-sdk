@@ -10,6 +10,10 @@
 
 #pragma once
 
+#include <functional>
+#include <optional>
+#include <vector>
+
 #include <rex/platform.h>
 #include <rex/result.h>
 #include <rex/types.h>
@@ -73,5 +77,18 @@ struct GuestStack {
  * @param alloc_base The first byte of the stack allocation, 0 for none.
  */
 void FreeGuestStack(GuestAddressSpace& memory, u32 alloc_base);
+
+/**
+ * Lists the return addresses of the functions on a guest stack, the innermost caller first.
+ *
+ * Every frame starts with the address of its caller's frame. A function stores its link register
+ * 8 bytes below its caller's frame, so a leaf's slot, which it never writes, may hold an old value.
+ *
+ * @param frame The guest r1.
+ * @param read Reads a big endian word, or nothing where no memory is mapped.
+ * @param limit The most addresses to return.
+ */
+[[nodiscard]] std::vector<u32> GuestReturnAddresses(
+    u32 frame, const std::function<std::optional<u32>(u32)>& read, size_t limit = 32);
 
 }  // namespace rex::kernel
