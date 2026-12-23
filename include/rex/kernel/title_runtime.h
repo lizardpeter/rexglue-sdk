@@ -181,6 +181,15 @@ class REX_KERNEL_API TitleRuntime final : public rex::NonCopyable {
 
   kernel::IModuleRegistry& GetModuleRegistry();
 
+  /**
+   * Lets the running title hand over to another one. XexVerifyImageHeaders then accepts the image of
+   * that title, and XAM's loader posts its request to start it; the host ends this title and starts
+   * the other. Every other title is still refused.
+   *
+   * @param title_id The ID in the image's execution info.
+   */
+  void AllowTitleLaunch(u32 title_id);
+
   /** Select a verified loaded retail XAM before launch. The original load reference stays pinned. */
   bool SelectRetailXam(u32 handle);
   bool IsSelectedRetailXamName(std::string_view name) const;

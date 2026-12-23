@@ -376,6 +376,10 @@ kernel::IModuleRegistry& TitleRuntime::GetModuleRegistry() {
   return state_->GetModuleRegistry();
 }
 
+void TitleRuntime::AllowTitleLaunch(u32 title_id) {
+  state_->launchable_titles.push_back(title_id);
+}
+
 bool TitleRuntime::SelectRetailXam(u32 handle) {
   if (!IsLoaded() || IsRunning() || !handle || state_->retail_xam_hmodule) return false;
   auto& registry = GetModuleRegistry();

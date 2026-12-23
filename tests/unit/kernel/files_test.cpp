@@ -3018,6 +3018,26 @@ REX_TEST_CASE("metro_io_runtime: launching another title is refused, not reporte
   });
 }
 
+REX_TEST_CASE("metro_io_runtime: only a title the host can start may replace this one",
+              "[kernel][xex][metro_io_runtime]") {
+  KernelFixture fixture;
+  fixture.GetRuntime().AllowTitleLaunch(0x584D07D1);
+  fixture.RunOnGuestThread([](Caller& c) {
+    const u32 headers = c.Alloc(0x1000);
+    c.Store32(headers, 0x58455832);  // XEX2
+    c.Store32(headers + 0x14, 2);    // optional headers: the entry point and the execution info
+    c.Store32(headers + 0x18, 0x00010100);
+    c.Store32(headers + 0x20, 0x00040006);
+    c.Store32(headers + 0x24, 0x400);
+    c.Store32(headers + 0x40C, 0x584D07D1);
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x1000}) == 0u);
+    c.Store32(headers + 0x40C, 0x584807E1);
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x1000}) == 0xC00000BBu);
+    c.Store32(headers + 0x24, 0xFFFFFFF8);  // execution info outside the headers
+    CHECK(c.Kernel("XexVerifyImageHeaders", {headers, 0x1000}) == 0xC00000BBu);
+  });
+}
+
 // An original 17559 XEX, staged locally only (METRO_ORIGINAL_XEX names one, such as dash.xex from
 // the system update): its headers verify under the system key and the security info offset
 // becomes the buffer address of the security info.

@@ -30,6 +30,7 @@
 #include <string>
 #include <rex/filesystem/file_system.h>
 #include <rex/filesystem/file.h>
+#include <algorithm>
 #include <cstring>
 #include <span>
 #include <rex/kernel/object/object_table.h>
@@ -313,13 +314,30 @@ u32 XexLoadImageHeaders_entry(u32 name_address, MappedVoid headers, u32 size) {
   return VerifyXexHeaders(buffer, headers_size, headers.GetGuestAddress());
 }
 
+namespace {
+/** The title ID in the execution info of raw XEX headers, 0 when they hold none. */
+u32 TitleOfHeaders(const u8* headers, u32 size) {
+  constexpr u32 kFirst = 0x18, kTitle = 0xC;
+  auto word = [headers](u32 at) { return static_cast<u32>(*reinterpret_cast<const be_u32*>(headers + at)); };
+  const u32 count = word(0x14);
+  for (u32 at = kFirst; (at - kFirst) / 8 < count && at + 8 <= size; at += 8) {
+    if (word(at) != kXEXHeaderExecutionInfo) continue;
+    const u32 info = word(at + 4);
+    return size >= kTitle + 4 && info <= size - kTitle - 4 ? word(info + kTitle) : 0;
+  }
+  return 0;
+}
+}  // namespace
+
 /**
  * XexVerifyImageHeaders: checks headers already read from an image. XAM's loader asks only before
- * it replaces the running title, which this runtime cannot do: the other executable has no
- * recompiled code. So valid headers are refused too, and XAM takes its own path for a title that
- * will not start. Reporting success left the console waiting for a launch that never came.
+ * it replaces the running title. This runtime cannot do that itself, so a title is accepted only
+ * when the host can start it in this one's place (TitleRuntime::AllowTitleLaunch): the others have
+ * no recompiled code, and XAM takes its own path for a title that will not start. Reporting
+ * success for one left the console waiting for a launch that never came.
  *
- * @return X_STATUS_NOT_SUPPORTED for a valid image, or why it is not one.
+ * @return X_STATUS_SUCCESS for a title the host can start, X_STATUS_NOT_SUPPORTED for another
+ *         valid image, or why it is not one.
  */
 u32 XexVerifyImageHeaders_entry(MappedVoid headers, u32 size) {
   constexpr u32 kBufferTooSmall = 0xC0000023, kInvalidImage = 0xC000007B, kPage = 0x800;
@@ -330,9 +348,11 @@ u32 XexVerifyImageHeaders_entry(MappedVoid headers, u32 size) {
   const u8* buffer = headers.As<u8*>();
   if (std::memcmp(buffer, "XEX2", 4) != 0)
     return kInvalidImage;
-  REXKRNL_ERROR(
-      "XexVerifyImageHeaders: another title was launched, and only the one this program was "
-      "built from can run");
+  const u32 title = TitleOfHeaders(buffer, size);
+  if (std::ranges::contains(StateOf(kernel::GetCurrent()).launchable_titles, title))
+    return X_STATUS_SUCCESS;
+  REXKRNL_ERROR("XexVerifyImageHeaders: title {:08X} was launched, which this program has no code for",
+                title);
   return X_STATUS_NOT_SUPPORTED;
 }
 

@@ -394,6 +394,8 @@ class TitleState : public ITitleExit, public ITitleDebugOutput, public rex::NonC
   std::atomic<u32> fiber_count{0}; /**< Fibers created, for unique IDs. */
   std::atomic<u32> audio_submit_logs{0};
   u32 retail_xam_hmodule = 0;
+  /** Titles the host can start after this one. Filled before launch. */
+  std::vector<u32> launchable_titles;
   std::atomic<u32> metro_xam_graphics_callback{0};
   struct MetroSystemBuffers {
     std::mutex mutex;
