@@ -36,6 +36,7 @@ add_executable(
   gpu/dxbc_operand_test.cpp
   gpu/present_policy_test.cpp
   gpu/vblank_pacing_test.cpp
+  gpu/replaced_contents_test.cpp
   gpu/shader_interpreter_test.cpp
   gpu/shader_translation_test.cpp
   gpu/tessellation_glsl_test.cpp

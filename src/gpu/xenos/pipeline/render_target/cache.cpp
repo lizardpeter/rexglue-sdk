@@ -341,7 +341,8 @@ void RenderTargetCache::BeginFrame() {
 
 bool RenderTargetCache::Update(bool is_rasterization_done,
                                xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                               u32 normalized_color_mask, const Shader& vertex_shader) {
+                               u32 normalized_color_mask, const Shader& vertex_shader,
+                               const Shader* pixel_shader) {
   const xenos::RegisterFile& regs = GetRegisterFile();
   bool interlock_barrier_only = GetPath() == Path::kPixelShaderInterlock;
 
@@ -445,6 +446,7 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
     for (auto& transfers : last_update_transfers_) {
       transfers.clear();
     }
+    std::ranges::fill(last_update_transfer_cutouts_, nullptr);
   }
 
   if (!depth_and_color_rts_used_bits) {
@@ -553,11 +555,46 @@ bool RenderTargetCache::Update(bool is_rasterization_done,
 
   // Transfers are assumed to succeed from here on, even if the implementation fails them.
 
+  if (!interlock_barrier_only) {
+    // A draw replacing the contents of an area, like a clear, does not need them transferred. With
+    // asynchronous pipelines the draw may be skipped, which must not lose the contents.
+    u32 replaced_rts = depth_and_color_rts_used_bits &
+                       draw_state::GetReplacedRenderTargets(regs, normalized_depth_control,
+                                                            normalized_color_mask, pixel_shader);
+    if (replaced_rts && !settings_.async_shader_compilation.Get()) {
+      bool transfers_needed = false;
+      for (u32 i = 0; i < edram_bases_sorted_count && !transfers_needed; ++i) {
+        u32 rt_bit_index = edram_bases_sorted[i].second;
+        transfers_needed =
+            ((replaced_rts >> rt_bit_index) & 1) &&
+            WouldOwnershipChangeRequireTransfers(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i]);
+      }
+      std::optional<DrawExtentEstimator::Rectangle> covered;
+      if (transfers_needed) {
+        covered = draw_extent_estimator_.GetCoveredRectangle(vertex_shader);
+      }
+      if (covered) {
+        // Transfer rectangles have a granularity of 8 pixels, so only whole blocks are cut out.
+        u32 left = (covered->left + 7) & ~u32(7), top = (covered->top + 7) & ~u32(7);
+        u32 right = covered->right & ~u32(7), bottom = covered->bottom & ~u32(7);
+        if (left < right && top < bottom) {
+          last_update_replaced_rectangle_ = {left, top, right - left, bottom - top};
+          u32 rt_replaced;
+          while (rex::bit_scan_forward(replaced_rts, &rt_replaced)) {
+            replaced_rts &= ~(static_cast<u32>(1) << rt_replaced);
+            last_update_transfer_cutouts_[rt_replaced] = &last_update_replaced_rectangle_;
+          }
+        }
+      }
+    }
+  }
+
   for (u32 i = 0; i < edram_bases_sorted_count; ++i) {
     const std::pair<u32, u32>& rt_base_index = edram_bases_sorted[i];
     u32 rt_bit_index = rt_base_index.second;
     ChangeOwnership(rt_keys[rt_bit_index], 0, rt_lengths_tiles[i],
-                    interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index]);
+                    interlock_barrier_only ? nullptr : &last_update_transfers_[rt_bit_index],
+                    interlock_barrier_only ? nullptr : last_update_transfer_cutouts_[rt_bit_index]);
   }
 
   if (interlock_barrier_only) {
@@ -1048,7 +1085,7 @@ bool RenderTargetCache::WouldOwnershipChangeRequireTransfers(RenderTargetKey des
 void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_base_relative,
                                         u32 length_tiles,
                                         std::vector<Transfer>* transfers_append_out,
-                                        const Transfer::Rectangle* resolve_clear_cutout) {
+                                        const Transfer::Rectangle* cutout) {
   // xenos::kEDRAMTileCount with length 0 is valid when both start and end are clamped to it.
   REX_ASSERT(start_tiles_base_relative <=
              (xenos::kEDRAMTileCount - static_cast<u32>(length_tiles != 0)));
@@ -1087,10 +1124,10 @@ void RenderTargetCache::ChangeOwnership(RenderTargetKey dest, u32 start_tiles_ba
         RenderTargetKey transfer_source = it->second.render_target;
         if (!transfer_source.IsEmpty() && transfer_source != dest) {
           u32 transfer_end_tiles = std::min(it->second.end_tiles, extent_end);
-          if (!resolve_clear_cutout ||
+          if (!cutout ||
               Transfer::GetRangeRectangles(it->first, transfer_end_tiles, dest.base_tiles,
                                            dest_pitch_tiles, dest.msaa_samples, dest_is_64bpp,
-                                           nullptr, resolve_clear_cutout)) {
+                                           nullptr, cutout)) {
             RenderTargetKey transfer_host_depth_source =
                 host_depth_encoding_different
                     ? it->second.GetHostDepthRenderTarget(dest.GetDepthFormat())

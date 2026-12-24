@@ -147,6 +147,14 @@ class VulkanCommandProcessor : public CommandProcessor {
     REX_ASSERT(submission_open_);
     return deferred_command_buffer_;
   }
+  /**
+   * Returns the command list that runs before all commands of the open submission, for uploads to
+   * memory none of them uses. It starts out empty and must stay outside render passes.
+   */
+  DeferredCommandBuffer& GetEarlyCommandBuffer() {
+    REX_ASSERT(submission_open_);
+    return early_command_buffer_;
+  }
 
   bool IsSubmissionOpen() const { return submission_open_; }
   u64 GetCurrentSubmission() const {
@@ -209,6 +217,12 @@ class VulkanCommandProcessor : public CommandProcessor {
    * Begins a render pass from the render target cache if not started yet. The submission must be
    * open.
    */
+  /** Counts a copy between host render targets sharing EDRAM in the statistics of the frame. */
+  void CountFrameTransfer(u64 pixels) {
+    ++frame_stats_.transfers;
+    frame_stats_.transfer_pixels += pixels;
+  }
+
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer);
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -528,6 +542,9 @@ class VulkanCommandProcessor : public CommandProcessor {
     u32 copies = 0;
     u64 indices = 0;
     u64 fence_wait_us = 0;
+    /** Render target contents copied between host render targets sharing EDRAM. */
+    u32 transfers = 0;
+    u64 transfer_pixels = 0;
     u32 submissions = 0;
     f64 gpu_us = 0.0;
     /** The host work of the frame's submissions, the guest's draws among it. */
@@ -579,6 +596,7 @@ class VulkanCommandProcessor : public CommandProcessor {
   std::vector<CommandBuffer> command_buffers_writable_;
   std::deque<std::pair<u64, CommandBuffer>> command_buffers_submitted_;
   DeferredCommandBuffer deferred_command_buffer_;
+  DeferredCommandBuffer early_command_buffer_;
 
   std::vector<VkSparseMemoryBind> sparse_memory_binds_;
   std::vector<SparseBufferBind> sparse_buffer_binds_;

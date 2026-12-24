@@ -1276,9 +1276,10 @@ bool VulkanRenderTargetCache::Resolve(IPhysicalMemory& memory, VulkanSharedMemor
 
 bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
                                      xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                                     u32 normalized_color_mask, const Shader& vertex_shader) {
+                                     u32 normalized_color_mask, const Shader& vertex_shader,
+                                     const Shader* pixel_shader) {
   if (!RenderTargetCache::Update(is_rasterization_done, normalized_depth_control,
-                                 normalized_color_mask, vertex_shader)) {
+                                 normalized_color_mask, vertex_shader, pixel_shader)) {
     return false;
   }
 
@@ -1293,7 +1294,8 @@ bool VulkanRenderTargetCache::Update(bool is_rasterization_done,
       RenderTarget* const* depth_and_color_render_targets = GetLastUpdateAccumulatedRenderTargets();
 
       PerformTransfersAndResolveClears(1 + xenos::kMaxColorRenderTargets,
-                                       depth_and_color_render_targets, GetLastUpdateTransfers());
+                                       depth_and_color_render_targets, GetLastUpdateTransfers(),
+                                       nullptr, nullptr, GetLastUpdateTransferCutouts());
 
       if (depth_and_color_render_targets[0]) {
         render_pass_key.depth_and_color_used |= 1 << 0;
@@ -4172,12 +4174,17 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
     u32 render_target_count, RenderTarget* const* render_targets,
     const std::vector<Transfer>* render_target_transfers,
     const u64* render_target_resolve_clear_values,
-    const Transfer::Rectangle* resolve_clear_rectangle) {
+    const Transfer::Rectangle* resolve_clear_rectangle,
+    const Transfer::Rectangle* const* transfer_cutouts) {
   REX_ASSERT(GetPath() == Path::kHostRenderTargets);
 
   const gpu::vulkan::VulkanDevice* const vulkan_device = command_processor_.GetVulkanDevice();
   u64 current_submission = command_processor_.GetCurrentSubmission();
   DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+
+  auto get_cutout = [&](u32 render_target_index) {
+    return transfer_cutouts ? transfer_cutouts[render_target_index] : resolve_clear_rectangle;
+  };
 
   bool resolve_clear_needed = render_target_resolve_clear_values && resolve_clear_rectangle;
   VkClearRect resolve_clear_rect;
@@ -4247,7 +4254,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
       Transfer::Rectangle transfer_rectangles[Transfer::kMaxRectanglesWithCutout];
       u32 transfer_rectangle_count = transfer.GetRectangles(
           dest_rt_key.base_tiles, dest_rt_key.pitch_tiles_at_32bpp, dest_rt_key.msaa_samples, false,
-          transfer_rectangles, resolve_clear_rectangle);
+          transfer_rectangles, get_cutout(i));
       REX_ASSERT(transfer_rectangle_count != 0);
       HostDepthStoreRectangleConstant host_depth_store_rectangle_constant;
       for (u32 j = 0; j < transfer_rectangle_count; ++j) {
@@ -4475,7 +4482,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
                                                : TransferMode::kColorToStencilBit;
             stencil_clear_rectangle_count += transfer.GetRectangles(
                 dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-                nullptr, resolve_clear_rectangle);
+                nullptr, get_cutout(i));
           } else {
             if (dest_rt_key.is_depth) {
               if (host_depth_source_vulkan_rt) {
@@ -4557,7 +4564,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_stencil_clear_rectangles[Transfer::kMaxRectanglesWithCutout];
           u32 transfer_stencil_clear_rectangle_count = transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_stencil_clear_rectangles, resolve_clear_rectangle);
+              transfer_stencil_clear_rectangles, get_cutout(i));
           for (u32 j = 0; j < transfer_stencil_clear_rectangle_count; ++j) {
             const Transfer::Rectangle& stencil_clear_rectangle =
                 transfer_stencil_clear_rectangles[j];
@@ -4605,7 +4612,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
         auto it_merged_first = it, it_merged_last = it;
         u32 transfer_rectangle_count = transfer_invocation_first.transfer.GetRectangles(
             dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-            nullptr, resolve_clear_rectangle);
+            nullptr, get_cutout(i));
         for (auto it_merge = std::next(it_merged_first);
              it_merge != current_transfer_invocations_.cend(); ++it_merge) {
           if (!transfer_invocation_first.CanBeMergedIntoOneDraw(*it_merge)) {
@@ -4613,7 +4620,7 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           }
           transfer_rectangle_count += it_merge->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              nullptr, resolve_clear_rectangle);
+              nullptr, get_cutout(i));
           it_merged_last = it_merge;
         }
         REX_ASSERT(transfer_rectangle_count != 0);
@@ -4651,10 +4658,12 @@ void VulkanRenderTargetCache::PerformTransfersAndResolveClears(
           Transfer::Rectangle transfer_invocation_rectangles[Transfer::kMaxRectanglesWithCutout];
           u32 transfer_invocation_rectangle_count = it_merged->transfer.GetRectangles(
               dest_rt_key.base_tiles, dest_pitch_tiles, dest_rt_key.msaa_samples, dest_is_64bpp,
-              transfer_invocation_rectangles, resolve_clear_rectangle);
+              transfer_invocation_rectangles, get_cutout(i));
           REX_ASSERT(transfer_invocation_rectangle_count != 0);
           for (u32 j = 0; j < transfer_invocation_rectangle_count; ++j) {
             const Transfer::Rectangle& transfer_rectangle = transfer_invocation_rectangles[j];
+            command_processor_.CountFrameTransfer(u64(transfer_rectangle.width_pixels) *
+                                                  transfer_rectangle.height_pixels);
             f32 transfer_rectangle_x0 =
                 -1.0f + static_cast<f32>(transfer_rectangle.x_pixels) * pixels_to_ndc_x;
             f32 transfer_rectangle_y0 =

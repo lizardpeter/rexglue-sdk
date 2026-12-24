@@ -131,11 +131,13 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    * @param normalized_depth_control Depth control with the register normalization applied.
    * @param normalized_color_mask Color write mask, 4 bits per render target.
    * @param vertex_shader Vertex shader of the draw, used to estimate the extent.
+   * @param pixel_shader Pixel shader of the draw, null when none is used.
    * @return False when a required render target could not be created or the surface is unsupported.
    */
   virtual bool Update(bool is_rasterization_done,
                       xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-                      u32 normalized_color_mask, const Shader& vertex_shader);
+                      u32 normalized_color_mask, const Shader& vertex_shader,
+                      const Shader* pixel_shader);
 
   /**
    * Returns a mask where bit 0 is set when a depth render target is bound on the host and bits 1
@@ -266,7 +268,7 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
         kMaxRectanglesWithoutCutout * kMaxCutoutBorderRectangles;
     /**
      * Returns the rectangles covering a tile range, skipping the optional cutout, the area a
-     * resolve clear sets to a single value. The result is the number of rectangles written.
+     * resolve clear or the draw needing the transfer replaces. The result is the number of rectangles written.
      *
      * @param start_tiles First tile of the range.
      * @param end_tiles Tile after the last one of the range.
@@ -432,6 +434,13 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
     REX_ASSERT(GetPath() == Path::kHostRenderTargets);
     return last_update_transfers_;
   }
+  /**
+   * Returns the area of each render target that the draw itself replaces, null where it needs all
+   * of the old contents. The transfers of the last update do not have to fill these areas.
+   */
+  const Transfer::Rectangle* const* GetLastUpdateTransferCutouts() const {
+    return last_update_transfer_cutouts_;
+  }
 
   HostDepthStoreRenderTargetConstant GetHostDepthStoreRenderTargetConstant(
       u32 pitch_tiles, bool msaa_2x_supported) const {
@@ -573,11 +582,11 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
    * @param start_tiles_base_relative First tile, relative to the base.
    * @param length_tiles Tile count of the range.
    * @param transfers_append_out Receives the transfers, may be null.
-   * @param resolve_clear_cutout Area excluded from transfers, may be null.
+   * @param cutout Area excluded from transfers, may be null.
    */
   void ChangeOwnership(RenderTargetKey dest, u32 start_tiles_base_relative, u32 length_tiles,
                        std::vector<Transfer>* transfers_append_out,
-                       const Transfer::Rectangle* resolve_clear_cutout = nullptr);
+                       const Transfer::Rectangle* cutout = nullptr);
 
   /** May hold null after a failed creation, to prevent attempting to create it twice. */
   std::unordered_map<RenderTargetKey, std::unique_ptr<RenderTarget>, RenderTargetKey::Hasher>
@@ -605,6 +614,8 @@ class REX_GPU_XENOS_API RenderTargetCache : public rex::NonCopyable {
   bool are_accumulated_render_targets_valid_ = false;
   /** Transfer sources for each render target after an update, grouped by source. */
   std::vector<Transfer> last_update_transfers_[1 + xenos::kMaxColorRenderTargets];
+  Transfer::Rectangle last_update_replaced_rectangle_ = {};
+  const Transfer::Rectangle* last_update_transfer_cutouts_[1 + xenos::kMaxColorRenderTargets] = {};
 };
 
 }  // namespace rex::gpu

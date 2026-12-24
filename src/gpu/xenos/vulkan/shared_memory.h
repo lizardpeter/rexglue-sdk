@@ -34,6 +34,7 @@ class VulkanSharedMemory : public SharedMemory {
   void Shutdown(bool from_destructor = false);
 
   void CompletedSubmissionUpdated();
+  void BeginSubmission();
   void EndSubmission();
 
   enum class Usage : u8 {
@@ -59,6 +60,13 @@ class VulkanSharedMemory : public SharedMemory {
   bool UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) override;
 
  private:
+  /**
+   * Copies page ranges from guest memory.
+   *
+   * @param command_buffer Receives the copy commands.
+   */
+  bool CopyUploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges,
+                        DeferredCommandBuffer& command_buffer);
   void GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_mask,
                      VkAccessFlags& access_mask) const;
 
@@ -75,6 +83,11 @@ class VulkanSharedMemory : public SharedMemory {
 
   std::unique_ptr<gpu::vulkan::VulkanUploadBufferPool> upload_buffer_pool_;
   std::vector<VkBufferCopy> upload_regions_;
+  /** Temporary storage for UploadRanges. */
+  std::vector<std::pair<u32, u32>> upload_ranges_before_submission_;
+  std::vector<std::pair<u32, u32>> upload_ranges_in_order_;
+  /** True when the current submission has uploads running before its other commands. */
+  bool uploaded_before_submission_ = false;
 };
 
 }  // namespace rex::gpu::vulkan

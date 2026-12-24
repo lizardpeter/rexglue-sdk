@@ -12,11 +12,14 @@
 #pragma once
 
 #include <cstdint>
+#include <functional>
 #include <optional>
+#include <span>
 
 #include "gpu/xenos/pipeline/shader/interpreter.h"
 #include "gpu/xenos/pipeline/shader/shader.h"
 #include "gpu/xenos/xenos_settings.h"
+#include "gpu/xenos/xenos_export.h"
 #include <rex/xenos/register.h>
 #include <rex/memory.h>
 #include <rex/guest.h>
@@ -48,30 +51,69 @@ class DrawExtentEstimator {
    */
   u32 EstimateMaxY(bool try_to_estimate_vertex_max_y, const Shader& vertex_shader);
 
+  /** Area in pixels, exclusive at the right and bottom. */
+  struct Rectangle {
+    u32 left = 0;
+    u32 top = 0;
+    u32 right = 0;
+    u32 bottom = 0;
+  };
+
+  /**
+   * Returns the whole pixels inside a rectangle given by three of its corners, or nothing when the
+   * corners are not those of an axis aligned rectangle or no pixel is inside.
+   */
+  REX_GPU_XENOS_API static std::optional<Rectangle> GetPixelsInside(std::span<const f32, 3> x,
+                                                                    std::span<const f32, 3> y);
+
+  /**
+   * Returns the area in which the current draw covers every sample of every pixel, or nothing when
+   * that is not certain. Only a single unclipped axis aligned rectangle qualifies, which is how
+   * titles clear render targets. The area is inside the scissor and never larger than the truth.
+   *
+   * @param vertex_shader Vertex shader with analyzed ucode.
+   */
+  std::optional<Rectangle> GetCoveredRectangle(const Shader& vertex_shader);
+
  private:
-  class PositionYExportSink : public ShaderInterpreter::ExportSink {
+  class PositionExportSink : public ShaderInterpreter::ExportSink {
    public:
     void Export(xenos::ucode::ExportRegister export_register, const f32* value,
                 u32 value_mask) override;
 
     void Reset() {
+      position_x_.reset();
       position_y_.reset();
+      position_z_.reset();
       position_w_.reset();
       point_size_.reset();
       vertex_kill_.reset();
     }
 
+    const std::optional<f32>& GetPositionX() const { return position_x_; }
     const std::optional<f32>& GetPositionY() const { return position_y_; }
+    const std::optional<f32>& GetPositionZ() const { return position_z_; }
     const std::optional<f32>& GetPositionW() const { return position_w_; }
     const std::optional<f32>& GetPointSize() const { return point_size_; }
     const std::optional<u32>& GetVertexKill() const { return vertex_kill_; }
 
    private:
+    std::optional<f32> position_x_;
     std::optional<f32> position_y_;
+    std::optional<f32> position_z_;
     std::optional<f32> position_w_;
     std::optional<f32> point_size_;
     std::optional<u32> vertex_kill_;
   };
+
+  /**
+   * Runs the vertex shader for each vertex of the current draw.
+   *
+   * @param on_vertex Receives the exports of every vertex that is not killed.
+   * @return False when the vertices cannot be processed on the CPU.
+   */
+  bool ProcessVertices(const Shader& vertex_shader,
+                       const std::function<void(const PositionExportSink&)>& on_vertex);
 
   const xenos::RegisterFile& register_file_;
   const XenosSettings& settings_;

@@ -347,6 +347,59 @@ u32 GetNormalizedColorMask(const xenos::RegisterFile& regs, u32 pixel_shader_wri
   return normalized_color_mask;
 }
 
+u32 GetReplacedRenderTargets(const xenos::RegisterFile& regs,
+                             xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                             u32 normalized_color_mask, const Shader* pixel_shader) {
+  // Anything that can discard a covered sample leaves the old contents visible.
+  if (pixel_shader && pixel_shader->DoesKillPixels()) {
+    return 0;
+  }
+  if (normalized_color_mask) {
+    auto rb_colorcontrol = regs.Get<xenos::reg::RB_COLORCONTROL>();
+    if (rb_colorcontrol.alpha_to_mask_enable ||
+        (rb_colorcontrol.alpha_test_enable &&
+         rb_colorcontrol.alpha_func != xenos::CompareFunction::kAlways)) {
+      return 0;
+    }
+  }
+  if (normalized_depth_control.z_enable &&
+      normalized_depth_control.zfunc != xenos::CompareFunction::kAlways) {
+    return 0;
+  }
+  bool stencil_replaced = false;
+  if (normalized_depth_control.stencil_enable) {
+    // A back face configuration is for polygons only, and the callers handle rectangles.
+    if (normalized_depth_control.stencilfunc != xenos::CompareFunction::kAlways ||
+        normalized_depth_control.backface_enable) {
+      return 0;
+    }
+    stencil_replaced =
+        (normalized_depth_control.stencilzpass == xenos::StencilOp::kReplace ||
+         normalized_depth_control.stencilzpass == xenos::StencilOp::kZero) &&
+        regs.Get<xenos::reg::RB_STENCILREFMASK>().stencilwritemask == 0xFF;
+  }
+
+  u32 replaced = 0;
+  if (normalized_depth_control.z_enable && normalized_depth_control.z_write_enable &&
+      stencil_replaced && !(pixel_shader && pixel_shader->IsDepthWritten())) {
+    replaced |= 1;
+  }
+  for (u32 i = 0; i < xenos::kMaxColorRenderTargets; ++i) {
+    auto blend = regs.Get<xenos::reg::RB_BLENDCONTROL>(
+        xenos::reg::RB_BLENDCONTROL::kRTRegisterIndices[i]);
+    if (((normalized_color_mask >> (4 * i)) & 0b1111) == 0b1111 &&
+        blend.color_srcblend == xenos::BlendFactor::kOne &&
+        blend.color_destblend == xenos::BlendFactor::kZero &&
+        blend.color_comb_fcn == xenos::BlendOp::kAdd &&
+        blend.alpha_srcblend == xenos::BlendFactor::kOne &&
+        blend.alpha_destblend == xenos::BlendFactor::kZero &&
+        blend.alpha_comb_fcn == xenos::BlendOp::kAdd) {
+      replaced |= u32(1) << (1 + i);
+    }
+  }
+  return replaced;
+}
+
 void AddMemExportRanges(const xenos::RegisterFile& regs, const Shader& shader,
                         std::vector<MemExportRange>& ranges_out) {
   if (!shader.GetMemExportEMWritten()) {

@@ -40,6 +40,18 @@ class DeferredCommandBuffer {
     u32 pipeline_binds = 0;
     u32 copies = 0;
     u64 copied_bytes = 0;
+
+    Work& operator+=(const Work& other) {
+      passes += other.passes;
+      pass_pixels += other.pass_pixels;
+      draws += other.draws;
+      dispatches += other.dispatches;
+      barriers += other.barriers;
+      pipeline_binds += other.pipeline_binds;
+      copies += other.copies;
+      copied_bytes += other.copied_bytes;
+      return *this;
+    }
   };
 
   void Reset();

@@ -61,7 +61,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
   Path GetPath() const override { return path_; }
 
   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-              u32 normalized_color_mask, const Shader& vertex_shader) override;
+              u32 normalized_color_mask, const Shader& vertex_shader,
+              const Shader* pixel_shader) override;
 
   void InvalidateCommandListRenderTargets() {
     are_current_command_list_render_targets_valid_ = false;
@@ -616,7 +617,8 @@ class D3D12RenderTargetCache final : public RenderTargetCache {
       u32 render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
       const u64* render_target_resolve_clear_values = nullptr,
-      const Transfer::Rectangle* resolve_clear_rectangle = nullptr);
+      const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
+      const Transfer::Rectangle* const* transfer_cutouts = nullptr);
 
   /** Takes 1 + xenos::kMaxColorRenderTargets render targets, depth first, then color. */
   void SetCommandListRenderTargets(RenderTarget* const* depth_and_color_render_targets);

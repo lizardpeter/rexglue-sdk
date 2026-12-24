@@ -182,7 +182,30 @@ void VulkanSharedMemory::CompletedSubmissionUpdated() {
   upload_buffer_pool_->Reclaim(command_processor_.GetCompletedSubmission());
 }
 
+void VulkanSharedMemory::BeginSubmission() {
+  ResetPagesUsedInSubmission();
+  uploaded_before_submission_ = false;
+}
+
 void VulkanSharedMemory::EndSubmission() {
+  if (uploaded_before_submission_) {
+    // Makes the uploads visible to every usage, as the usage tracking does not know about them.
+    VkPipelineStageFlags dst_stage_mask;
+    VkAccessFlags dst_access_mask;
+    GetUsageMasks(Usage::kRead, dst_stage_mask, dst_access_mask);
+    VkBufferMemoryBarrier barrier = {};
+    barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+    barrier.srcAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.dstAccessMask =
+        dst_access_mask | VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+    barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+    barrier.buffer = buffer_;
+    barrier.offset = 0;
+    barrier.size = VK_WHOLE_SIZE;
+    command_processor_.GetEarlyCommandBuffer().CmdVkPipelineBarrier(
+        VK_PIPELINE_STAGE_TRANSFER_BIT, dst_stage_mask, 0, 0, nullptr, 1, &barrier, 0, nullptr);
+  }
   upload_buffer_pool_->FlushWrites();
 }
 
@@ -253,17 +276,57 @@ bool VulkanSharedMemory::AllocateSparseHostGPUMemoryRange(u32 offset_allocations
 }
 
 bool VulkanSharedMemory::UploadRanges(const std::vector<std::pair<u32, u32>>& upload_page_ranges) {
-  if (upload_page_ranges.empty()) {
+  // Uploading between draws ends the render pass and stalls the GPU, and titles write new vertices
+  // for nearly every draw. Pages the submission has not used yet are uploaded before it instead.
+  upload_ranges_before_submission_.clear();
+  upload_ranges_in_order_.clear();
+  for (const std::pair<u32, u32>& range : upload_page_ranges) {
+    (WasUsedInSubmission(range.first, range.second) ? upload_ranges_in_order_
+                                                    : upload_ranges_before_submission_)
+        .push_back(range);
+  }
+
+  if (!upload_ranges_before_submission_.empty()) {
+    DeferredCommandBuffer& command_buffer = command_processor_.GetEarlyCommandBuffer();
+    if (!uploaded_before_submission_) {
+      uploaded_before_submission_ = true;
+      // Waits for whatever the submissions before this one do with the buffer.
+      VkPipelineStageFlags src_stage_mask;
+      VkAccessFlags src_access_mask;
+      GetUsageMasks(Usage::kRead, src_stage_mask, src_access_mask);
+      VkBufferMemoryBarrier barrier = {};
+      barrier.sType = VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER;
+      barrier.srcAccessMask = VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.dstAccessMask = VK_ACCESS_TRANSFER_WRITE_BIT;
+      barrier.srcQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.dstQueueFamilyIndex = VK_QUEUE_FAMILY_IGNORED;
+      barrier.buffer = buffer_;
+      barrier.offset = 0;
+      barrier.size = VK_WHOLE_SIZE;
+      command_buffer.CmdVkPipelineBarrier(src_stage_mask, VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 0,
+                                          nullptr, 1, &barrier, 0, nullptr);
+    }
+    if (!CopyUploadRanges(upload_ranges_before_submission_, command_buffer)) {
+      return false;
+    }
+  }
+
+  if (upload_ranges_in_order_.empty()) {
     return true;
   }
   // The ranges are sorted, so front and back bound the barrier.
   Use(Usage::kTransferDestination,
-      std::make_pair(upload_page_ranges.front().first << GetPageSizeLog2(),
-                     (upload_page_ranges.back().first + upload_page_ranges.back().second -
-                      upload_page_ranges.front().first)
+      std::make_pair(upload_ranges_in_order_.front().first << GetPageSizeLog2(),
+                     (upload_ranges_in_order_.back().first + upload_ranges_in_order_.back().second -
+                      upload_ranges_in_order_.front().first)
                          << GetPageSizeLog2()));
   command_processor_.SubmitBarriers(true);
-  DeferredCommandBuffer& command_buffer = command_processor_.GetDeferredCommandBuffer();
+  return CopyUploadRanges(upload_ranges_in_order_, command_processor_.GetDeferredCommandBuffer());
+}
+
+bool VulkanSharedMemory::CopyUploadRanges(
+    const std::vector<std::pair<u32, u32>>& upload_page_ranges,
+    DeferredCommandBuffer& command_buffer) {
   u64 submission_current = command_processor_.GetCurrentSubmission();
   bool successful = true;
   upload_regions_.clear();
@@ -336,7 +399,7 @@ void VulkanSharedMemory::GetUsageMasks(Usage usage, VkPipelineStageFlags& stage_
   switch (usage) {
     case Usage::kComputeWrite:
       stage_mask = VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT;
-      access_mask = VK_ACCESS_SHADER_READ_BIT;
+      access_mask = VK_ACCESS_SHADER_READ_BIT | VK_ACCESS_SHADER_WRITE_BIT;
       return;
     case Usage::kTransferDestination:
       stage_mask = VK_PIPELINE_STAGE_TRANSFER_BIT;

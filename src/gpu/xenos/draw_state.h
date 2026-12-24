@@ -241,6 +241,20 @@ REX_GPU_XENOS_API u32 GetNormalizedColorMask(const xenos::RegisterFile& regs,
                                              u32 pixel_shader_writes_color_targets);
 
 /**
+ * Returns the render targets whose old contents do not matter wherever the draw covers a sample,
+ * because the draw replaces every bit there no matter what was stored before.
+ *
+ * @param normalized_depth_control Result of GetNormalizedDepthControl.
+ * @param normalized_color_mask Result of GetNormalizedColorMask.
+ * @param pixel_shader Pixel shader with analyzed ucode, null when none is used.
+ * @return Bit 0 for depth and stencil, bits 1 to 4 for the color render targets.
+ */
+REX_GPU_XENOS_API u32 GetReplacedRenderTargets(const xenos::RegisterFile& regs,
+                                               xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
+                                               u32 normalized_color_mask,
+                                               const Shader* pixel_shader);
+
+/**
  * Converts a title 2x MSAA sample index to a host sample index.
  *
  * With native 2x MSAA the top left sample is 1 and the bottom right sample is 0. Otherwise the

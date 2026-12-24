@@ -565,6 +565,7 @@ VulkanCommandProcessor::VulkanCommandProcessor(VulkanXenosGraphicsDriver* graphi
                                                IGuestInterrupts& interrupts)
     : CommandProcessor(graphics_system, info, memory, watch, interrupts),
       deferred_command_buffer_(*this),
+      early_command_buffer_(*this, size_t{16} * 1024),
       transient_descriptor_allocator_uniform_buffer_(
           static_cast<const gpu::vulkan::VulkanProvider*>(graphics_system->GetProvider())
               ->GetVulkanDevice(),
@@ -2148,12 +2149,13 @@ void VulkanCommandProcessor::LogFrameStats() {
     const double fence_wait_ms = frame_stats_.fence_wait_us / 1000.0;
     REXGPU_INFO(
         "GPU_FRAME_STATS frame={} draws={} tess_draws={} copies={} indices={} fence_wait_ms={:.1f} "
-        "frame_ms={:.1f} worker_ms={:.2f} gpu_ms={:.2f} submissions={} passes={} pass_mpix={:.2f} "
+        "frame_ms={:.1f} worker_ms={:.2f} gpu_ms={:.2f} submissions={} passes={} pass_mpix={:.2f} transfers={} transfer_mpix={:.2f} "
         "host_draws={} dispatches={} barriers={} pipelines={} host_copies={} copied_kb={}",
         frame_stats_frame_, frame_stats_.draws, frame_stats_.domain_draws, frame_stats_.copies,
         frame_stats_.indices, fence_wait_ms, frame_ms, frame_ms - guest_wait_ms - fence_wait_ms,
         frame_stats_.gpu_us / 1000.0, frame_stats_.submissions, work.passes,
-        work.pass_pixels / 1e6, work.draws, work.dispatches, work.barriers, work.pipeline_binds,
+        work.pass_pixels / 1e6, frame_stats_.transfers, frame_stats_.transfer_pixels / 1e6,
+        work.draws, work.dispatches, work.barriers, work.pipeline_binds,
         work.copies, work.copied_bytes >> 10);
     frame_stats_start_ = now;
     frame_stats_guest_wait_us_ = guest_wait_us_;
@@ -3706,7 +3708,7 @@ bool VulkanCommandProcessor::IssueDraw(xenos::PrimitiveType prim_type, u32 index
 
   const VulkanPipelineCache::IPipelineLayoutProvider* pipeline_layout_provider;
   if (!render_target_cache_->Update(is_rasterization_done, normalized_depth_control,
-                                    normalized_color_mask, *vertex_shader)) {
+                                    normalized_color_mask, *vertex_shader, pixel_shader)) {
     return draw_fail("render_target_update");
   }
 
@@ -5012,6 +5014,7 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
 
     // The deferred command buffer submits to the real one at the end, after async pipelines finish.
     deferred_command_buffer_.Reset();
+    early_command_buffer_.Reset();
 
     dynamic_viewport_update_needed_ = true;
     dynamic_scissor_update_needed_ = true;
@@ -5031,6 +5034,11 @@ bool VulkanCommandProcessor::BeginSubmission(bool is_guest_command) {
     current_external_compute_pipeline_ = VK_NULL_HANDLE;
     current_guest_graphics_pipeline_layout_ = nullptr;
     current_graphics_descriptor_sets_bound_up_to_date_ = 0;
+
+    // Every submission has to request the pages it reads, for the shared memory to order uploads.
+    vertex_buffers_in_sync_[0] = 0;
+    vertex_buffers_in_sync_[1] = 0;
+    shared_memory_->BeginSubmission();
 
     primitive_processor_->BeginSubmission();
 
@@ -5248,21 +5256,12 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
     }
     WriteFrameStatsTimestamp(command_buffer.buffer, false);
-    deferred_command_buffer_.Execute(command_buffer.buffer);
-    WriteFrameStatsTimestamp(command_buffer.buffer, true);
-    {
-      const DeferredCommandBuffer::Work& work = deferred_command_buffer_.GetExecutedWork();
-      DeferredCommandBuffer::Work& total = frame_stats_.work;
-      ++frame_stats_.submissions;
-      total.passes += work.passes;
-      total.pass_pixels += work.pass_pixels;
-      total.draws += work.draws;
-      total.dispatches += work.dispatches;
-      total.barriers += work.barriers;
-      total.pipeline_binds += work.pipeline_binds;
-      total.copies += work.copies;
-      total.copied_bytes += work.copied_bytes;
+    ++frame_stats_.submissions;
+    for (DeferredCommandBuffer* commands : {&early_command_buffer_, &deferred_command_buffer_}) {
+      commands->Execute(command_buffer.buffer);
+      frame_stats_.work += commands->GetExecutedWork();
     }
+    WriteFrameStatsTimestamp(command_buffer.buffer, true);
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
     }

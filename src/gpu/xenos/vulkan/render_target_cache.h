@@ -108,7 +108,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                u32& written_length_out);
 
   bool Update(bool is_rasterization_done, xenos::reg::RB_DEPTHCONTROL normalized_depth_control,
-              u32 normalized_color_mask, const Shader& vertex_shader) override;
+              u32 normalized_color_mask, const Shader& vertex_shader,
+              const Shader* pixel_shader) override;
   RenderPassKey GetLastUpdateRenderPassKey() const { return last_update_render_pass_key_; }
   VkRenderPass GetLastUpdateRenderPass() const { return last_update_render_pass_; }
   const Framebuffer* GetLastUpdateFramebuffer() const { return last_update_framebuffer_; }
@@ -779,7 +780,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
       u32 render_target_count, RenderTarget* const* render_targets,
       const std::vector<Transfer>* render_target_transfers,
       const u64* render_target_resolve_clear_values = nullptr,
-      const Transfer::Rectangle* resolve_clear_rectangle = nullptr);
+      const Transfer::Rectangle* resolve_clear_rectangle = nullptr,
+      const Transfer::Rectangle* const* transfer_cutouts = nullptr);
 
   /**
    * Returns the compute pipeline copying a host render target to the EDRAM buffer, or

@@ -37,6 +37,7 @@ void SharedMemory::InitializeCommon() {
   num_system_page_flags_ = ((kBufferSize >> page_size_log2_) + 63) / 64;
   system_page_flags_valid_.assign(num_system_page_flags_, 0);
   system_page_flags_valid_and_gpu_written_.assign(num_system_page_flags_, 0);
+  pages_used_in_submission_.Reset(num_system_page_flags_ * 64);
 
   write_listener_ = write_watch_.AddWriteListener(*this);
   write_listener_registered_ = true;
@@ -254,6 +255,8 @@ void SharedMemory::RangeWrittenByGPU(u32 start, u32 length) {
   FireWatches(page_first, page_last, true);
 
   MarkRangeValid(start, length, true);
+
+  pages_used_in_submission_.Insert(page_first, page_last - page_first + 1);
 }
 
 bool SharedMemory::AllocateSparseHostGPUMemoryRange([[maybe_unused]] u32 offset_allocations,
@@ -441,11 +444,12 @@ bool SharedMemory::RequestRanges(const std::pair<u32, u32>* ranges, size_t count
   REX_PROFILE_PLOT("gpu/shared_memory/request_ranges_upload_count",
                    static_cast<u32>(upload_ranges_.size()));
 
-  if (upload_ranges_.empty()) {
-    return true;
+  bool uploaded = upload_ranges_.empty() || UploadRanges(upload_ranges_);
+  for (const std::pair<u32, u32>& range : merged_ranges) {
+    pages_used_in_submission_.Insert(range.first >> page_size_log2_,
+                                     range.second >> page_size_log2_);
   }
-
-  return UploadRanges(upload_ranges_);
+  return uploaded;
 }
 
 bool SharedMemory::IsRangeValid(u32 start,u32 length) const {
