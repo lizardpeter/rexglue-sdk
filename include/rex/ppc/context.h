@@ -34,6 +34,10 @@
 #define _MM_DENORMALS_ZERO_MASK 0x0040
 #endif
 
+namespace rex::platform {
+REX_API void PollingHint();
+}  // namespace rex::platform
+
 namespace rex::ppc {
 
 #if defined(__x86_64__) || defined(_M_X64)
@@ -125,9 +129,10 @@ inline void DelayHint() {
 
 /**
  * cctpl (or 1,1,1) lowers the hardware thread's priority so the other thread on the core
- * runs: on the host the thread gives up its time slice to any other runnable thread.
+ * runs, which busy waits do in each iteration: on the host the thread gives up its time
+ * slice, and sleeps when the wait takes long.
  */
-inline void LowerPriorityHint() { std::this_thread::yield(); }
+inline void LowerPriorityHint() { rex::platform::PollingHint(); }
 
 }  // namespace rex::ppc
 

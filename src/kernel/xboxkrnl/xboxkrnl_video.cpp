@@ -15,6 +15,7 @@
 #include <cstring>
 #include <string>
 
+#include <rex/platform/thread.h>
 #include <rex/kernel/types/memory.h>
 #include <rex/memory/mapped_ptr.h>
 #include <rex/title.h>
@@ -344,27 +345,36 @@ void VdSetSystemCommandBufferGpuIdentifierAddress_entry(MappedVoid identifier) {
   REXKRNL_INFO("METRO_SYSTEM_BUFFER progress_bound={}", address != 0);
 }
 
-u32 VdQuerySystemCommandBuffer_entry(u32 record) {
+static bool QuerySystemCommandBuffer(u32 record) {
   auto& state = kernel::GetCurrentState();
-  if (!UseMetroSystemBuffers(state)) return 0;
+  if (!UseMetroSystemBuffers(state)) return false;
   auto& memory = kernel::GetCurrent().GetGuestMemory();
   auto& buffers = state.metro_system_buffers;
   std::lock_guard lock(buffers.mutex);
   const u32 marker = buffers.markers[(buffers.write+1)%3];
-  if (!buffers.gpu_address || !marker || !memory.GetReadOnlySpan(buffers.gpu_address,4)) return 0;
+  if (!buffers.gpu_address || !marker || !memory.GetReadOnlySpan(buffers.gpu_address,4)) return false;
   const u32 physical = state.GetAddressSpace()->GetPhysicalAddress(buffers.gpu_address);
-  if (physical==UINT32_MAX) return 0;
+  if (physical==UINT32_MAX) return false;
   const u32 complete = state.GetAddressSpace()->TranslatePhysical<const be_u32*>(physical)
                            ->Load(std::memory_order_acquire);
-  if (buffers.sequence-marker < buffers.sequence-complete) return 0;
+  if (buffers.sequence-marker < buffers.sequence-complete) return false;
   // The render thread uses a null argument for a non-consuming availability
   // check. When an output is supplied, the retail routine takes a record.
   if (record) {
     const auto output = memory.GetWritableSpan(record,0x94);
-    if (!output) return 0;
+    if (!output) return false;
     buffers.Take(output->data());
   }
-  return 1;
+  return true;
+}
+
+u32 VdQuerySystemCommandBuffer_entry(u32 record) {
+  const bool available = QuerySystemCommandBuffer(record);
+  if (!available && !record) {
+    // XAM asks over and over until the GPU has finished a buffer, as long as an overlay is open.
+    rex::platform::PollingHint();
+  }
+  return available;
 }
 
 

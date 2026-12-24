@@ -106,6 +106,15 @@ void SleepFor(std::chrono::duration<Rep, Period> duration) {
   SleepFor(std::chrono::duration_cast<std::chrono::microseconds>(duration));
 }
 
+/**
+ * Tells that the calling thread polls memory in a loop, call it once per iteration before looking.
+ * After a short time of polling it sleeps until SignalPolledMemory runs or a millisecond passes.
+ */
+REX_API void PollingHint();
+
+/** Wakes the threads sleeping in PollingHint, call it after writing memory they may poll. */
+REX_API void SignalPolledMemory();
+
 /** Returns the CPU time the calling thread has used. It is kernel plus user time. */
 REX_API std::chrono::milliseconds GetCurrentThreadCPUTime();
 

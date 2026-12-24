@@ -10,6 +10,7 @@
  */
 
 #include <atomic>
+#include <chrono>
 #include <condition_variable>
 #include <mutex>
 #include <thread>
@@ -19,6 +20,66 @@
 #include <rex/platform/thread.h>
 
 namespace rex::platform {
+
+namespace {
+
+struct PolledMemory {
+  std::mutex mutex;
+  std::condition_variable cond;
+  std::atomic<u32> writes{0};
+  std::atomic<u32> sleepers{0};
+};
+
+PolledMemory& GetPolledMemory() {
+  // Never destroyed, as guest threads may poll while the process exits.
+  static auto& polled = *new PolledMemory();
+  return polled;
+}
+
+}  // namespace
+
+void PollingHint() {
+  using Clock = std::chrono::steady_clock;
+  // Iterations further apart than this belong to different loops.
+  constexpr std::chrono::microseconds kLongestIteration{50};
+  constexpr std::chrono::microseconds kSpinTime{50};
+  constexpr std::chrono::milliseconds kLongestSleep{1};
+  thread_local Clock::time_point loop_start;
+  thread_local Clock::time_point last_iteration;
+  thread_local u32 writes_seen = 0;
+
+  PolledMemory& polled = GetPolledMemory();
+  const auto now = Clock::now();
+  if (now - last_iteration > kLongestIteration) {
+    loop_start = now;
+  }
+  last_iteration = now;
+  if (now - loop_start < kSpinTime) {
+    writes_seen = polled.writes.load();
+    std::this_thread::yield();
+    return;
+  }
+  // A write since the last iteration may be the one the loop waits for, so it looks again first.
+  if (polled.writes.load() == writes_seen) {
+    std::unique_lock lock(polled.mutex);
+    ++polled.sleepers;
+    polled.cond.wait_for(lock, kLongestSleep,
+                         [&] { return polled.writes.load() != writes_seen; });
+    --polled.sleepers;
+  }
+  writes_seen = polled.writes.load();
+  last_iteration = Clock::now();
+}
+
+void SignalPolledMemory() {
+  PolledMemory& polled = GetPolledMemory();
+  ++polled.writes;
+  // Pairs with PollingHint, which counts itself as a sleeper before reading the writes.
+  if (polled.sleepers.load()) {
+    { std::lock_guard lock(polled.mutex); }
+    polled.cond.notify_all();
+  }
+}
 
 struct Fence::Impl {
   using StateT = uint_fast32_t;

@@ -106,6 +106,7 @@ add_executable(
   base/logger_test.cpp
   base/math_test.cpp
   base/propagate_const_test.cpp
+  base/polling_test.cpp
   base/sleep_test.cpp
   base/socket_test.cpp
   base/socket_wait_test.cpp

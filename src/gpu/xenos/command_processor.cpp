@@ -67,6 +67,8 @@ void StoreReleaseHost(IPhysicalMemory& memory, u32 address, u32 value) {
     REXGPU_WARN_ONCE(store_failed_once, 0, "GPU: Store to physical {:08X} failed, {}", physical,
                      stored.error().message);
   }
+  // Guests poll fences and the read pointer to wait for the GPU.
+  rex::platform::SignalPolledMemory();
 }
 
 void StoreRelease(IPhysicalMemory& memory, u32 address, u32 value) {

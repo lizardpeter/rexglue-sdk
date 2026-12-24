@@ -147,6 +147,35 @@ TimerWait WaitOnSleepTimer(std::chrono::microseconds duration, bool alertable) {
   }
 }
 
+/**
+ * Sleeps for at least the duration. The timer may end up to about half a millisecond late, and the
+ * time is not made up by spinning: guests have dozens of threads sleeping for a millisecond, and a
+ * spin at the end of every sleep keeps whole processors busy.
+ */
+SleepResult SleepUntilElapsed(std::chrono::microseconds duration, bool alertable) {
+  // Below this a timer costs more than the wait.
+  constexpr std::chrono::microseconds kShortestTimerWait{100};
+  const auto target = std::chrono::steady_clock::now() + duration;
+  for (auto now = target - duration; now < target; now = std::chrono::steady_clock::now()) {
+    const auto left = std::chrono::ceil<std::chrono::microseconds>(target - now);
+    if (left < kShortestTimerWait) {
+      YieldProcessor();
+      continue;
+    }
+    TimerWait result = WaitOnSleepTimer(left, alertable);
+    if (result == TimerWait::kFailed) {
+      const auto milliseconds = std::chrono::ceil<std::chrono::milliseconds>(left).count();
+      result = SleepEx(static_cast<DWORD>(milliseconds), alertable) == WAIT_IO_COMPLETION
+                   ? TimerWait::kAlerted
+                   : TimerWait::kElapsed;
+    }
+    if (result == TimerWait::kAlerted) {
+      return SleepResult::kAlerted;
+    }
+  }
+  return SleepResult::kSuccess;
+}
+
 }  // namespace
 
 void SleepFor(std::chrono::microseconds duration) {
@@ -154,16 +183,7 @@ void SleepFor(std::chrono::microseconds duration) {
     MaybeYield();
     return;
   }
-  constexpr std::chrono::microseconds kSpinTail{250};
-  const auto target = std::chrono::steady_clock::now() + duration;
-  if (duration > kSpinTail &&
-      WaitOnSleepTimer(duration - kSpinTail, false) != TimerWait::kElapsed) {
-    ::Sleep(static_cast<DWORD>(
-        std::chrono::duration_cast<std::chrono::milliseconds>(duration - kSpinTail).count()));
-  }
-  while (std::chrono::steady_clock::now() < target) {
-    YieldProcessor();
-  }
+  (void)SleepUntilElapsed(duration, false);
 }
 
 std::chrono::milliseconds GetCurrentThreadCPUTime() {
@@ -183,27 +203,7 @@ SleepResult AlertableSleep(std::chrono::microseconds duration) {
   if (duration <= std::chrono::microseconds::zero()) {
     return SleepEx(0, TRUE) == WAIT_IO_COMPLETION ? SleepResult::kAlerted : SleepResult::kSuccess;
   }
-  constexpr std::chrono::microseconds kSpinTail{250};
-  const auto target = std::chrono::steady_clock::now() + duration;
-  if (duration > kSpinTail) {
-    switch (WaitOnSleepTimer(duration - kSpinTail, true)) {
-      case TimerWait::kAlerted:
-        return SleepResult::kAlerted;
-      case TimerWait::kFailed:
-        if (SleepEx(
-                static_cast<DWORD>(std::chrono::ceil<std::chrono::milliseconds>(duration).count()),
-                TRUE) == WAIT_IO_COMPLETION) {
-          return SleepResult::kAlerted;
-        }
-        return SleepResult::kSuccess;
-      case TimerWait::kElapsed:
-        break;
-    }
-  }
-  while (std::chrono::steady_clock::now() < target) {
-    YieldProcessor();
-  }
-  return SleepResult::kSuccess;
+  return SleepUntilElapsed(duration, true);
 }
 
 TLSHandle AllocateTLSHandle() {
