@@ -284,6 +284,7 @@ void CommandProcessor::WorkerThreadMain() {
     u32 write_ptr_index = write_ptr_index_.load();
     if (write_ptr_index == 0xBAADF00D || read_ptr_index_ == write_ptr_index) {
       REX_PROFILE_SCOPE_TEXT("gpu", "rex::gpu::CommandProcessor::Stall");
+      const ScopedMicroseconds waited(guest_wait_us_);
       PrepareForWait();
       do {
         const int wait_time_ms = 5;
@@ -1073,6 +1074,7 @@ bool CommandProcessor::ExecutePacketType3_WAIT_REG_MEM(memory::RingBuffer* reade
 
   bool matched = false;
   u32 attempts = 0;
+  const ScopedMicroseconds waited(guest_wait_us_);
   const auto back_off = [&attempts] {
     constexpr u32 kYields = 16;
     constexpr u32 kLongestSleepMicroseconds = 1000;

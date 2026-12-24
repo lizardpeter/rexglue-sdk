@@ -30,8 +30,23 @@ class DeferredCommandBuffer {
   DeferredCommandBuffer(const VulkanCommandProcessor& command_processor,
                         size_t initial_size_bytes = size_t{1024} * 1024);
 
+  /** What the recorded commands ask of the GPU. */
+  struct Work {
+    u32 passes = 0;
+    u64 pass_pixels = 0;
+    u32 draws = 0;
+    u32 dispatches = 0;
+    u32 barriers = 0;
+    u32 pipeline_binds = 0;
+    u32 copies = 0;
+    u64 copied_bytes = 0;
+  };
+
   void Reset();
   void Execute(VkCommandBuffer command_buffer);
+
+  /** Returns the work of the last Execute. */
+  const Work& GetExecutedWork() const { return executed_; }
 
   // render_pass_begin->pNext must be null.
   void CmdVkBeginRenderPass(const VkRenderPassBeginInfo* render_pass_begin,
@@ -578,6 +593,7 @@ class DeferredCommandBuffer {
 
   /** uintmax_t elements give uint64_t and pointer alignment to all structures. */
   Stream command_stream_;
+  Work executed_;
 };
 
 }  // namespace rex::gpu::vulkan

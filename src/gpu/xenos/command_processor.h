@@ -266,6 +266,26 @@ class REX_GPU_XENOS_API CommandProcessor : public rex::NonCopyable {
   virtual void PrepareForWait();
   virtual void ReturnFromWait();
 
+  /** Adds the time a scope lasts to a count of microseconds. */
+  class ScopedMicroseconds {
+   public:
+    explicit ScopedMicroseconds(u64& total) : total_(total) {}
+    ~ScopedMicroseconds() {
+      total_ += static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                                     std::chrono::steady_clock::now() - start_)
+                                     .count());
+    }
+    ScopedMicroseconds(const ScopedMicroseconds&) = delete;
+    ScopedMicroseconds& operator=(const ScopedMicroseconds&) = delete;
+
+   private:
+    u64& total_;
+    std::chrono::steady_clock::time_point start_ = std::chrono::steady_clock::now();
+  };
+
+  /** How long the worker has waited for the guest: for commands, and in WAIT_REG_MEM. */
+  u64 guest_wait_us_ = 0;
+
   u32 ExecutePrimaryBuffer(u32 start_index, u32 end_index);
   virtual void OnPrimaryBufferEnd() {}
   bool ExecuteIndirectBuffer(u32 ptr, u32 length);

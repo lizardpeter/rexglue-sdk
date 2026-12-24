@@ -48,6 +48,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
   VkPipeline bound_graphics_pipeline = VK_NULL_HANDLE;
 #endif
   size_t stream_remaining = command_stream_.Size();
+  executed_ = {};
   while (stream_remaining) {
     const CommandHeader& header = *reinterpret_cast<const CommandHeader*>(stream);
     stream += kCommandHeaderSizeElements;
@@ -56,6 +57,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
     switch (header.command) {
       case Command::kVkBeginRenderPass: {
         auto& args = *reinterpret_cast<const ArgsVkBeginRenderPass*>(stream);
+        ++executed_.passes;
+        executed_.pass_pixels +=
+            u64{args.render_area.extent.width} * args.render_area.extent.height;
         size_t offset_bytes = sizeof(ArgsVkBeginRenderPass);
         VkRenderPassBeginInfo render_pass_begin_info;
         render_pass_begin_info.sType = VK_STRUCTURE_TYPE_RENDER_PASS_BEGIN_INFO;
@@ -114,6 +118,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkBindPipeline: {
         auto& args = *reinterpret_cast<const ArgsVkBindPipeline*>(stream);
+        ++executed_.pipeline_binds;
 #if REX_PLATFORM_WIN32
         if (trace && args.pipeline_bind_point == VK_PIPELINE_BIND_POINT_GRAPHICS) {
           bound_graphics_pipeline = args.pipeline;
@@ -160,14 +165,18 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkCopyBuffer: {
         auto& args = *reinterpret_cast<const ArgsVkCopyBuffer*>(stream);
+        const auto* regions = reinterpret_cast<const VkBufferCopy*>(
+            reinterpret_cast<const u8*>(stream) +
+            rex::RoundUpPow2(sizeof(ArgsVkCopyBuffer), alignof(VkBufferCopy)));
+        ++executed_.copies;
+        for (u32 i = 0; i < args.region_count; ++i) executed_.copied_bytes += regions[i].size;
         dfn.vkCmdCopyBuffer(command_buffer, args.src_buffer, args.dst_buffer, args.region_count,
-                            reinterpret_cast<const VkBufferCopy*>(
-                                reinterpret_cast<const u8*>(stream) +
-                                rex::RoundUpPow2(sizeof(ArgsVkCopyBuffer), alignof(VkBufferCopy))));
+                            regions);
       } break;
 
       case Command::kVkCopyBufferToImage: {
         auto& args = *reinterpret_cast<const ArgsVkCopyBufferToImage*>(stream);
+        ++executed_.copies;
         dfn.vkCmdCopyBufferToImage(
             command_buffer, args.src_buffer, args.dst_image, args.dst_image_layout,
             args.region_count,
@@ -185,12 +194,14 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkDispatch: {
         auto& args = *reinterpret_cast<const ArgsVkDispatch*>(stream);
+        ++executed_.dispatches;
         dfn.vkCmdDispatch(command_buffer, args.group_count_x, args.group_count_y,
                           args.group_count_z);
       } break;
 
       case Command::kVkDraw: {
         auto& args = *reinterpret_cast<const ArgsVkDraw*>(stream);
+        ++executed_.draws;
 #if REX_PLATFORM_WIN32
         if (trace && traced_calls < 512) {
           REXGPU_INFO("METRO_VULKAN_TRACE seq={} draw pipeline={} vertices={} instances={} first_vertex={} first_instance={}",
@@ -204,6 +215,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkDrawIndexed: {
         auto& args = *reinterpret_cast<const ArgsVkDrawIndexed*>(stream);
+        ++executed_.draws;
         dfn.vkCmdDrawIndexed(command_buffer, args.index_count, args.instance_count,
                              args.first_index, args.vertex_offset, args.first_instance);
       } break;
@@ -219,6 +231,9 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkBeginRendering: {
         auto& args = *reinterpret_cast<const ArgsVkBeginRendering*>(stream);
+        ++executed_.passes;
+        executed_.pass_pixels +=
+            u64{args.render_area.extent.width} * args.render_area.extent.height;
         size_t offset_bytes =
             rex::RoundUpPow2(sizeof(ArgsVkBeginRendering), alignof(VkRenderingAttachmentInfo));
         const VkRenderingAttachmentInfo* color_attachments =
@@ -302,6 +317,7 @@ void DeferredCommandBuffer::Execute(VkCommandBuffer command_buffer) {
 
       case Command::kVkPipelineBarrier: {
         auto& args = *reinterpret_cast<const ArgsVkPipelineBarrier*>(stream);
+        ++executed_.barriers;
         size_t barrier_offset_bytes = sizeof(ArgsVkPipelineBarrier);
         const VkMemoryBarrier* memory_barriers = nullptr;
         if (args.memory_barrier_count) {

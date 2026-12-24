@@ -528,7 +528,20 @@ class VulkanCommandProcessor : public CommandProcessor {
     u32 copies = 0;
     u64 indices = 0;
     u64 fence_wait_us = 0;
+    u32 submissions = 0;
+    f64 gpu_us = 0.0;
+    /** The host work of the frame's submissions, the guest's draws among it. */
+    DeferredCommandBuffer::Work work;
   };
+  void WriteFrameStatsTimestamp(VkCommandBuffer command_buffer, bool end);
+  void ReadFrameStatsTimestamps(u64 first_submission, u64 last_submission);
+  void LogFrameStats();
+
+  static constexpr u32 kFrameStatsSubmissions = 256;
+  VkQueryPool frame_stats_query_pool_ = VK_NULL_HANDLE;
+  /** The submission whose timestamps each pair of queries holds, 0 for none. */
+  std::array<u64, kFrameStatsSubmissions> frame_stats_timed_{};
+  u64 frame_stats_guest_wait_us_ = 0;
   FrameStats frame_stats_;
   u64 frame_stats_frame_ = 0;
   std::chrono::steady_clock::time_point frame_stats_start_ = std::chrono::steady_clock::now();

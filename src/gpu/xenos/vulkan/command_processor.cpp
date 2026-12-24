@@ -1759,6 +1759,10 @@ void VulkanCommandProcessor::ShutdownContext() {
   const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
+  if (frame_stats_query_pool_ != VK_NULL_HANDLE) {
+    dfn.vkDestroyQueryPool(device, frame_stats_query_pool_, nullptr);
+    frame_stats_query_pool_ = VK_NULL_HANDLE;
+  }
 
   DestroyScratchBuffer();
 
@@ -2133,24 +2137,86 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
   gamma_ramp_pwl_current_frame_ = UINT32_MAX;
 }
 
+void VulkanCommandProcessor::LogFrameStats() {
+  if (GetVulkanSettings().frame_stats.Get()) {
+    const auto now = std::chrono::steady_clock::now();
+    const double frame_ms =
+        std::chrono::duration<double, std::milli>(now - frame_stats_start_).count();
+    const DeferredCommandBuffer::Work& work = frame_stats_.work;
+    // The worker's own time is what it did not wait for: the guest, or the GPU.
+    const double guest_wait_ms = (guest_wait_us_ - frame_stats_guest_wait_us_) / 1000.0;
+    const double fence_wait_ms = frame_stats_.fence_wait_us / 1000.0;
+    REXGPU_INFO(
+        "GPU_FRAME_STATS frame={} draws={} tess_draws={} copies={} indices={} fence_wait_ms={:.1f} "
+        "frame_ms={:.1f} worker_ms={:.2f} gpu_ms={:.2f} submissions={} passes={} pass_mpix={:.2f} "
+        "host_draws={} dispatches={} barriers={} pipelines={} host_copies={} copied_kb={}",
+        frame_stats_frame_, frame_stats_.draws, frame_stats_.domain_draws, frame_stats_.copies,
+        frame_stats_.indices, fence_wait_ms, frame_ms, frame_ms - guest_wait_ms - fence_wait_ms,
+        frame_stats_.gpu_us / 1000.0, frame_stats_.submissions, work.passes,
+        work.pass_pixels / 1e6, work.draws, work.dispatches, work.barriers, work.pipeline_binds,
+        work.copies, work.copied_bytes >> 10);
+    frame_stats_start_ = now;
+    frame_stats_guest_wait_us_ = guest_wait_us_;
+  }
+  frame_stats_ = {};
+  ++frame_stats_frame_;
+}
+
+void VulkanCommandProcessor::WriteFrameStatsTimestamp(VkCommandBuffer command_buffer, bool end) {
+  if (!GetVulkanSettings().frame_stats.Get()) return;
+  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  if (vulkan_device->GetProperties().timestampPeriod <= 0.0f) return;
+  if (frame_stats_query_pool_ == VK_NULL_HANDLE) {
+    VkQueryPoolCreateInfo create_info = {};
+    create_info.sType = VK_STRUCTURE_TYPE_QUERY_POOL_CREATE_INFO;
+    create_info.queryType = VK_QUERY_TYPE_TIMESTAMP;
+    create_info.queryCount = 2 * kFrameStatsSubmissions;
+    if (dfn.vkCreateQueryPool(vulkan_device->GetDevice(), &create_info, nullptr,
+                              &frame_stats_query_pool_) != VK_SUCCESS) {
+      frame_stats_query_pool_ = VK_NULL_HANDLE;
+      return;
+    }
+  }
+  const u64 submission = GetCurrentSubmission();
+  const u32 slot = static_cast<u32>(submission % kFrameStatsSubmissions);
+  if (!end) {
+    dfn.vkCmdResetQueryPool(command_buffer, frame_stats_query_pool_, 2 * slot, 2);
+    dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_TOP_OF_PIPE_BIT,
+                            frame_stats_query_pool_, 2 * slot);
+    frame_stats_timed_[slot] = 0;
+  } else {
+    dfn.vkCmdWriteTimestamp(command_buffer, VK_PIPELINE_STAGE_BOTTOM_OF_PIPE_BIT,
+                            frame_stats_query_pool_, 2 * slot + 1);
+    frame_stats_timed_[slot] = submission;
+  }
+}
+
+void VulkanCommandProcessor::ReadFrameStatsTimestamps(u64 first_submission, u64 last_submission) {
+  if (frame_stats_query_pool_ == VK_NULL_HANDLE) return;
+  const gpu::vulkan::VulkanDevice* const vulkan_device = GetVulkanDevice();
+  const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
+  for (u64 submission = first_submission; submission <= last_submission; ++submission) {
+    const u32 slot = static_cast<u32>(submission % kFrameStatsSubmissions);
+    if (frame_stats_timed_[slot] != submission) continue;
+    frame_stats_timed_[slot] = 0;
+    std::array<u64, 2> ticks{};
+    if (dfn.vkGetQueryPoolResults(vulkan_device->GetDevice(), frame_stats_query_pool_, 2 * slot, 2,
+                                  sizeof(ticks), ticks.data(), sizeof(u64),
+                                  VK_QUERY_RESULT_64_BIT) == VK_SUCCESS &&
+        ticks[1] > ticks[0]) {
+      frame_stats_.gpu_us += static_cast<f64>(ticks[1] - ticks[0]) *
+                             vulkan_device->GetProperties().timestampPeriod / 1000.0;
+    }
+  }
+}
+
 void VulkanCommandProcessor::IssueSwap([[maybe_unused]] u32 frontbuffer_ptr, u32 frontbuffer_width,
                                        u32 frontbuffer_height) {
   REX_PROFILE_SCOPE("gpu");
   vertex_buffers_in_sync_[0] = 0;
   vertex_buffers_in_sync_[1] = 0;
-  if (GetVulkanSettings().frame_stats.Get()) {
-    const auto now = std::chrono::steady_clock::now();
-    const double frame_ms =
-        std::chrono::duration<double, std::milli>(now - frame_stats_start_).count();
-    REXGPU_INFO(
-        "GPU_FRAME_STATS frame={} draws={} tess_draws={} copies={} indices={} fence_wait_ms={:.1f} "
-        "frame_ms={:.1f}",
-        frame_stats_frame_, frame_stats_.draws, frame_stats_.domain_draws, frame_stats_.copies,
-        frame_stats_.indices, frame_stats_.fence_wait_us / 1000.0, frame_ms);
-    frame_stats_start_ = now;
-  }
-  frame_stats_ = {};
-  ++frame_stats_frame_;
+  LogFrameStats();
 
   if (!graphics_system_)
     return;
@@ -4832,6 +4898,7 @@ void VulkanCommandProcessor::CheckSubmissionFenceAndDeviceLoss(u64 await_submiss
                       submissions_in_flight_fences_awaited_end);
   submissions_in_flight_fences_.erase(submissions_in_flight_fences_.cbegin(),
                                       submissions_in_flight_fences_awaited_end);
+  ReadFrameStatsTimestamps(submission_completed_ + 1, submission_completed_ + fences_awaited);
   submission_completed_ += fences_awaited;
 
   while (!submissions_in_flight_semaphores_.empty()) {
@@ -5180,7 +5247,22 @@ bool VulkanCommandProcessor::EndSubmission(bool is_swap) {
     if (dfn.vkBeginCommandBuffer(command_buffer.buffer, &command_buffer_begin_info) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to begin a Vulkan command buffer");
     }
+    WriteFrameStatsTimestamp(command_buffer.buffer, false);
     deferred_command_buffer_.Execute(command_buffer.buffer);
+    WriteFrameStatsTimestamp(command_buffer.buffer, true);
+    {
+      const DeferredCommandBuffer::Work& work = deferred_command_buffer_.GetExecutedWork();
+      DeferredCommandBuffer::Work& total = frame_stats_.work;
+      ++frame_stats_.submissions;
+      total.passes += work.passes;
+      total.pass_pixels += work.pass_pixels;
+      total.draws += work.draws;
+      total.dispatches += work.dispatches;
+      total.barriers += work.barriers;
+      total.pipeline_binds += work.pipeline_binds;
+      total.copies += work.copies;
+      total.copied_bytes += work.copied_bytes;
+    }
     if (dfn.vkEndCommandBuffer(command_buffer.buffer) != VK_SUCCESS) {
       REXGPU_FAIL(false, "Failed to end a Vulkan command buffer");
     }
