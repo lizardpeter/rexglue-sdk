@@ -255,6 +255,40 @@ void kernel::TitleState::RemoveTitleTerminateNotification(u32 registration) {
   std::erase(terminate_registrations_, registration);
 }
 
+namespace {
+
+// Makes the calling guest thread one of the system's while the object lives. The console runs the
+// title terminate notifications on a thread of the system's own loader. XAM's allocator gives a
+// thread of any other kind title memory, which the same notifications free: an object of a request
+// they made was gone while the thread that completed the request still used it (816A2588).
+class SystemProcessScope {
+ public:
+  SystemProcessScope(X_KTHREAD* thread, u32 system_process)
+      : thread_(thread),
+        process_(static_cast<u32>(thread->process)),
+        type_(thread->process_type),
+        type_dup_(thread->process_type_dup) {
+    thread_->process = system_process;
+    thread_->process_type = kXProcTypeSystem;
+    thread_->process_type_dup = kXProcTypeSystem;
+  }
+  ~SystemProcessScope() {
+    thread_->process = process_;
+    thread_->process_type = type_;
+    thread_->process_type_dup = type_dup_;
+  }
+  SystemProcessScope(const SystemProcessScope&) = delete;
+  SystemProcessScope& operator=(const SystemProcessScope&) = delete;
+
+ private:
+  X_KTHREAD* thread_;
+  u32 process_;
+  u8 type_;
+  u8 type_dup_;
+};
+
+}  // namespace
+
 bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::milliseconds timeout,
                                                         bool threads_stopped) {
   // The kernel is on the same list: at this priority its own entry ends the title's threads (17559
@@ -288,8 +322,11 @@ bool kernel::TitleState::RunTitleTerminateNotifications(std::chrono::millisecond
   };
   auto progress = std::make_shared<Progress>();
   std::future<void> done = progress->done.get_future();
-  auto run = [memory, functions = function_dispatcher_.get(), registrations, progress] {
+  auto run = [memory, functions = function_dispatcher_.get(), registrations, progress,
+              system_process = GetSystemProcess()] {
     kernel::ThreadState* state = kernel::ThreadState::Get();
+    SystemProcessScope scope(KernelThread::GetCallingThread()->GetGuestObject<X_KTHREAD>(),
+                             system_process);
     for (const u32 registration : registrations) {
       const u32 routine = memory->TranslateVirtual<X_EX_TITLE_TERMINATE_REGISTRATION*>(registration)
                               ->notification_routine;

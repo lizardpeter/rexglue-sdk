@@ -230,6 +230,14 @@ void WaitingTerminateRoutine(PPCContext& ctx, u8* base) {
   ctx.r3.u64 = 0;
 }
 
+std::atomic<u32> g_notify_process_type{0};
+
+void ProcessTypeTerminateRoutine(PPCContext& ctx, u8* base) {
+  Caller r(ctx, base, *rex::kernel::ThreadState::Get()->GetRuntime());
+  g_notify_process_type.store(r.Kernel("KeGetCurrentProcessType"));
+  ctx.r3.u64 = 0;
+}
+
 std::atomic<std::array<u8, 256>*> g_allocation_sink{nullptr};
 
 std::atomic<bool> g_exit_wait_armed{false};
@@ -601,6 +609,24 @@ REX_TEST_CASE("A terminate notification that waits forever is stopped with no ki
   StateOf(fixture.GetRuntime()).TerminateTitle();
   const i64 elapsed = MillisSince(start);
   CHECK(elapsed >= 1900);
+}
+
+REX_TEST_CASE("Terminate notifications run as the system process", "[kernel][shutdown]") {
+  KernelFixture fixture;
+  g_notify_process_type.store(~0u);
+  const u32 routine = StateOf(fixture.GetRuntime())
+                          .GetFunctionDispatcher()
+                          ->AllocateThunk(&ProcessTypeTerminateRoutine, 0);
+  REQUIRE(routine != 0);
+  fixture.RunOnGuestThread([routine](Caller& c) {
+    CHECK(c.Kernel("KeGetCurrentProcessType", {}) == rex::kernel::kXProcTypeUser);
+    const u32 registration = c.Alloc(0x10);
+    c.Store32(registration, routine);
+    c.Store32(registration + 4, 1);
+    c.Kernel("ExRegisterTitleTerminateNotification", {registration, 1});
+  });
+  StateOf(fixture.GetRuntime()).TerminateTitle();
+  CHECK(g_notify_process_type.load() == rex::kernel::kXProcTypeSystem);
 }
 
 REX_TEST_CASE("TerminateTitle stops a guest thread spinning in generated code",
