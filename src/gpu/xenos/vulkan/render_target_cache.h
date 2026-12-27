@@ -16,6 +16,8 @@
 #endif
 #include <xxhash.h>
 
+#include <filesystem>
+#include <fstream>
 #include <array>
 #include <cstdint>
 #include <cstring>
@@ -80,6 +82,12 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
                           IPhysicalMemory& memory, u32 draw_resolution_scale_x,
                           u32 draw_resolution_scale_y, VulkanCommandProcessor& command_processor);
   ~VulkanRenderTargetCache();
+
+  /**
+   * Builds the transfer and dump pipelines earlier runs of the title needed, and remembers the new
+   * ones for later runs.
+   */
+  void InitializePipelineStorage(const std::filesystem::path& cache_root, u32 title_id);
 
   /**
    * @param shared_memory_binding_count Count checked against the storage buffer limit.
@@ -611,6 +619,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
     }
   };
 
+  enum class StoredPipelineKind : u32 { kTransfer, kDump };
+
   union DumpPipelineKey {
     u32 key;
     struct {
@@ -767,6 +777,8 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    * @return Pointer to the pipelines, or null if failed to create a pipeline.
    */
   VkPipeline const* GetTransferPipelines(TransferPipelineKey key);
+  /** Appends a pipeline's key to the storage, unless it is not open. */
+  void StorePipelineKey(StoredPipelineKind kind, u32 key, u32 render_pass_key);
 
   /**
    * Performs ownership transfers for render targets. Each render target and vector may be null
@@ -843,6 +855,7 @@ class VulkanRenderTargetCache final : public RenderTargetCache {
    */
   std::unordered_map<TransferPipelineKey, std::array<VkPipeline, 4>, TransferPipelineKey::Hasher>
       transfer_pipelines_;
+  std::fstream pipeline_storage_file_;
 
   VkPipelineLayout dump_pipeline_layout_color_ = VK_NULL_HANDLE;
   VkPipelineLayout dump_pipeline_layout_depth_ = VK_NULL_HANDLE;

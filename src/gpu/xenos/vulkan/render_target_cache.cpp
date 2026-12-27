@@ -12,6 +12,7 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <chrono>
 #include <cstddef>
 #include <cstdint>
 #include <cstring>
@@ -33,11 +34,14 @@
 #include "gpu/xenos/vulkan/command_processor.h"
 #include "gpu/xenos/vulkan/deferred_command_buffer.h"
 #include "gpu/xenos/vulkan/render_target_cache.h"
+#include "gpu/xenos/vulkan/render_target_pipeline_storage.h"
 #include <rex/xenos/fetch.h>
 #include <rex/xenos/format.h>
 #include <rex/xenos/state.h>
 #include <rex/logging/log_category.h>
 #include <rex/math.h>
+#include <rex/platform/file.h>
+#include <rex/string/text.h>
 #include <rex/bit.h>
 #include "gpu/xenos/host/vulkan/vulkan_objects.h"
 
@@ -3905,6 +3909,82 @@ VkShaderModule VulkanRenderTargetCache::GetTransferShader(TransferShaderKey key)
   return shader_module;
 }
 
+using xenos_vulkan_storage::MakeStoredPipeline;
+using xenos_vulkan_storage::StoredPipeline;
+using xenos_vulkan_storage::StoredPipelineHeader;
+
+void VulkanRenderTargetCache::StorePipelineKey(StoredPipelineKind kind, u32 key,
+                                               u32 render_pass_key) {
+  if (!pipeline_storage_file_.is_open()) {
+    return;
+  }
+  const StoredPipeline stored = MakeStoredPipeline(static_cast<u32>(kind), key, render_pass_key);
+  platform::AppendStorageFile(pipeline_storage_file_, &stored, sizeof(stored));
+  pipeline_storage_file_.flush();
+}
+
+void VulkanRenderTargetCache::InitializePipelineStorage(const std::filesystem::path& cache_root,
+                                                        u32 title_id) {
+  pipeline_storage_file_.close();
+  if (GetPath() != Path::kHostRenderTargets) {
+    return;
+  }
+  const std::filesystem::path folder = cache_root / "shaders" / "shareable";
+  std::error_code error;
+  std::filesystem::create_directories(folder, error);
+  const std::filesystem::path path = folder / std::format("{:08X}.fbo.vk.xrtp", title_id);
+  std::fstream file;
+  if (!platform::OpenStorageFile(file, path)) {
+    REXGPU_ERROR("Failed to open the render target pipeline storage: {}",
+                 rex::string::PathToUTF8(path));
+    return;
+  }
+  StoredPipelineHeader header;
+  std::vector<StoredPipeline> kept;
+  if (platform::ReadStorageFile(file, &header, sizeof(header)) == sizeof(header) &&
+      header == StoredPipelineHeader{}) {
+    StoredPipeline stored;
+    while (platform::ReadStorageFile(file, &stored, sizeof(stored)) == sizeof(stored) &&
+           stored == MakeStoredPipeline(stored.kind, stored.key, stored.render_pass_key)) {
+      kept.push_back(stored);
+    }
+  }
+  file.close();
+  size_t built = 0;
+  for (const StoredPipeline& stored : kept) {
+    if (stored.kind == static_cast<u32>(StoredPipelineKind::kDump)) {
+      DumpPipelineKey key;
+      key.key = stored.key;
+      built += GetDumpPipeline(key) != VK_NULL_HANDLE;
+      continue;
+    }
+    TransferShaderKey shader_key;
+    shader_key.key = stored.key;
+    RenderPassKey render_pass_key;
+    render_pass_key.key = stored.render_pass_key;
+    // Written on a device with other depth formats: this one asks for another key.
+    if (stored.kind != static_cast<u32>(StoredPipelineKind::kTransfer) ||
+        shader_key.mode >= TransferMode::kCount ||
+        (render_pass_key.depth_format == xenos::DepthRenderTargetFormat::kD24S8 &&
+         (render_pass_key.depth_and_color_used & 1) && !depth_unorm24_vulkan_format_supported_)) {
+      continue;
+    }
+    built += GetTransferPipelines(TransferPipelineKey(render_pass_key, shader_key)) != nullptr;
+  }
+  if (!kept.empty()) {
+    REXGPU_INFO("Created {} render target pipelines from storage ({} stored)", built, kept.size());
+  }
+
+  file.open(path, std::ios::binary | std::ios::out | std::ios::trunc);
+  header = {};
+  platform::AppendStorageFile(file, &header, sizeof(header));
+  for (const StoredPipeline& stored : kept) {
+    platform::AppendStorageFile(file, &stored, sizeof(stored));
+  }
+  file.flush();
+  pipeline_storage_file_ = std::move(file);
+}
+
 VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipelineKey key) {
   auto pipeline_it = transfer_pipelines_.find(key);
   if (pipeline_it != transfer_pipelines_.end()) {
@@ -4131,8 +4211,11 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
   pipeline_create_info.subpass = 0;
   pipeline_create_info.basePipelineHandle = VK_NULL_HANDLE;
   pipeline_create_info.basePipelineIndex = -1;
-  if (dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1, &pipeline_create_info, nullptr,
-                                    &pipelines[0]) != VK_SUCCESS) {
+  const auto creation_start = std::chrono::steady_clock::now();
+  const VkResult creation_result = dfn.vkCreateGraphicsPipelines(
+      device, VK_NULL_HANDLE, 1, &pipeline_create_info, nullptr, &pipelines[0]);
+  command_processor_.CountPipelineBuild(creation_start);
+  if (creation_result != VK_SUCCESS) {
     REXGPU_ERROR(
         "VulkanRenderTargetCache: Failed to create the render target ownership "
         "transfer pipeline for render pass 0x{:08X}, shader 0x{:08X}",
@@ -4167,6 +4250,7 @@ VkPipeline const* VulkanRenderTargetCache::GetTransferPipelines(TransferPipeline
       }
     }
   }
+  StorePipelineKey(StoredPipelineKind::kTransfer, key.shader_key.key, key.render_pass_key.key);
   return transfer_pipelines_.emplace(key, pipelines).first->second.data();
 }
 
@@ -5457,10 +5541,12 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
   }
 
   // The handle is stored even on failure, so creation is not retried.
+  const auto creation_start = std::chrono::steady_clock::now();
   VkPipeline pipeline = gpu::vulkan::objects::CreateComputePipeline(
       command_processor_.GetVulkanDevice(),
       key.is_depth ? dump_pipeline_layout_depth_ : dump_pipeline_layout_color_,
       reinterpret_cast<const u32*>(shader_code.data()), sizeof(u32) * shader_code.size());
+  command_processor_.CountPipelineBuild(creation_start);
   if (pipeline == VK_NULL_HANDLE) {
     REXGPU_ERROR(
         "VulkanRenderTargetCache: Failed to create a render target dumping "
@@ -5468,6 +5554,9 @@ VkPipeline VulkanRenderTargetCache::GetDumpPipeline(DumpPipelineKey key) {
         UINT32_C(1) << static_cast<u32>(key.msaa_samples),
         key.is_depth ? xenos::GetDepthRenderTargetFormatName(key.GetDepthFormat())
                      : xenos::GetColorRenderTargetFormatName(key.GetColorFormat()));
+  }
+  if (pipeline != VK_NULL_HANDLE) {
+    StorePipelineKey(StoredPipelineKind::kDump, key.key, 0);
   }
   dump_pipelines_.emplace(key, pipeline);
   return pipeline;

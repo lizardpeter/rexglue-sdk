@@ -17,6 +17,7 @@
 #include <xxhash.h>
 #include <array>
 #include <atomic>
+#include <chrono>
 #include <cstdint>
 #include <cstring>
 #include <memory>
@@ -3079,8 +3080,10 @@ bool VulkanPipelineCache::CreatePipeline(const PipelineCreationArguments& creati
   const gpu::vulkan::VulkanDevice::Functions& dfn = vulkan_device->GetFunctions();
   const VkDevice device = vulkan_device->GetDevice();
   VkPipeline pipeline;
+  const auto creation_start = std::chrono::steady_clock::now();
   VkResult create_result = dfn.vkCreateGraphicsPipelines(device, VK_NULL_HANDLE, 1,
                                                          &pipeline_create_info, nullptr, &pipeline);
+  command_processor_.CountPipelineBuild(creation_start);
   if (create_result != VK_SUCCESS) {
     u64 ps_hash = creation_arguments.pixel_shader
                       ? creation_arguments.pixel_shader->GetShader().GetUcodeDataHash()

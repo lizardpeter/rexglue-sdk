@@ -223,6 +223,16 @@ class VulkanCommandProcessor : public CommandProcessor {
     frame_stats_.transfer_pixels += pixels;
   }
 
+  /** Adds a pipeline the driver has just built, on any thread, to the frame's statistics. */
+  void CountPipelineBuild(std::chrono::steady_clock::time_point start) {
+    pipeline_build_us_.fetch_add(
+        static_cast<u64>(std::chrono::duration_cast<std::chrono::microseconds>(
+                             std::chrono::steady_clock::now() - start)
+                             .count()),
+        std::memory_order_relaxed);
+    pipeline_builds_.fetch_add(1, std::memory_order_relaxed);
+  }
+
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
       VkRenderPass render_pass, const VulkanRenderTargetCache::Framebuffer* framebuffer);
   void SubmitBarriersAndEnterRenderTargetCacheRenderPass(
@@ -561,6 +571,11 @@ class VulkanCommandProcessor : public CommandProcessor {
   u64 frame_stats_guest_wait_us_ = 0;
   FrameStats frame_stats_;
   u64 frame_stats_frame_ = 0;
+  std::atomic<u64> pipeline_builds_{0};
+  std::atomic<u64> pipeline_build_us_{0};
+  u64 frame_stats_pipelines_ = 0;
+  u64 frame_stats_pipeline_us_ = 0;
+  u32 hitches_logged_ = 0;
   std::chrono::steady_clock::time_point frame_stats_start_ = std::chrono::steady_clock::now();
 
   bool cache_clear_requested_ = false;

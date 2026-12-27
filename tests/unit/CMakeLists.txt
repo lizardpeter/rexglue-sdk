@@ -36,6 +36,7 @@ add_executable(
   gpu/dxbc_operand_test.cpp
   gpu/present_policy_test.cpp
   gpu/vulkan_driver_teardown_test.cpp
+  gpu/render_target_pipeline_storage_test.cpp
   gpu/vblank_pacing_test.cpp
   gpu/replaced_contents_test.cpp
   gpu/shader_interpreter_test.cpp

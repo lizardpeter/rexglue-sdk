@@ -604,6 +604,7 @@ void VulkanCommandProcessor::InitializeShaderStorage(const std::filesystem::path
                                                      u32 title_id, bool blocking) {
   CommandProcessor::InitializeShaderStorage(cache_root, title_id, blocking);
   pipeline_cache_->InitializeShaderStorage(cache_root, title_id, blocking);
+  render_target_cache_->InitializePipelineStorage(cache_root, title_id);
 }
 
 bool VulkanCommandProcessor::ExecutePacketType3_EVENT_WRITE_ZPD(memory::RingBuffer* reader,
@@ -2139,10 +2140,23 @@ void VulkanCommandProcessor::OnGammaRampPWLValueWritten() {
 }
 
 void VulkanCommandProcessor::LogFrameStats() {
+  const auto now = std::chrono::steady_clock::now();
+  const double frame_ms =
+      std::chrono::duration<double, std::milli>(now - frame_stats_start_).count();
+  const u64 pipeline_us = pipeline_build_us_.load(std::memory_order_relaxed);
+  const u64 pipelines_built = pipeline_builds_.load(std::memory_order_relaxed) - frame_stats_pipelines_;
+  const double pipelines_ms = (pipeline_us - frame_stats_pipeline_us_) / 1000.0;
+  frame_stats_pipelines_ += pipelines_built;
+  frame_stats_pipeline_us_ = pipeline_us;
+  // A stutter on someone else's machine can only be found in the log it leaves.
+  constexpr double kHitchMs = 40.0;
+  constexpr u32 kMostHitchReports = 200;
+  if (pipelines_built && frame_ms >= kHitchMs && hitches_logged_ < kMostHitchReports) {
+    ++hitches_logged_;
+    REXGPU_INFO("GPU_HITCH frame={} frame_ms={:.1f} new_pipelines={} pipelines_ms={:.1f}",
+                frame_stats_frame_, frame_ms, pipelines_built, pipelines_ms);
+  }
   if (GetVulkanSettings().frame_stats.Get()) {
-    const auto now = std::chrono::steady_clock::now();
-    const double frame_ms =
-        std::chrono::duration<double, std::milli>(now - frame_stats_start_).count();
     const DeferredCommandBuffer::Work& work = frame_stats_.work;
     // The worker's own time is what it did not wait for: the guest, or the GPU.
     const double guest_wait_ms = (guest_wait_us_ - frame_stats_guest_wait_us_) / 1000.0;
@@ -2150,16 +2164,17 @@ void VulkanCommandProcessor::LogFrameStats() {
     REXGPU_INFO(
         "GPU_FRAME_STATS frame={} draws={} tess_draws={} copies={} indices={} fence_wait_ms={:.1f} "
         "frame_ms={:.1f} worker_ms={:.2f} gpu_ms={:.2f} submissions={} passes={} pass_mpix={:.2f} transfers={} transfer_mpix={:.2f} "
-        "host_draws={} dispatches={} barriers={} pipelines={} host_copies={} copied_kb={}",
+        "host_draws={} dispatches={} barriers={} pipelines={} host_copies={} copied_kb={} "
+        "new_pipelines={} pipelines_ms={:.1f}",
         frame_stats_frame_, frame_stats_.draws, frame_stats_.domain_draws, frame_stats_.copies,
         frame_stats_.indices, fence_wait_ms, frame_ms, frame_ms - guest_wait_ms - fence_wait_ms,
         frame_stats_.gpu_us / 1000.0, frame_stats_.submissions, work.passes,
         work.pass_pixels / 1e6, frame_stats_.transfers, frame_stats_.transfer_pixels / 1e6,
         work.draws, work.dispatches, work.barriers, work.pipeline_binds,
-        work.copies, work.copied_bytes >> 10);
-    frame_stats_start_ = now;
+        work.copies, work.copied_bytes >> 10, pipelines_built, pipelines_ms);
     frame_stats_guest_wait_us_ = guest_wait_us_;
   }
+  frame_stats_start_ = now;
   frame_stats_ = {};
   ++frame_stats_frame_;
 }

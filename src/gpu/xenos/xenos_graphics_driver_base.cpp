@@ -209,10 +209,6 @@ Result<void> XenosGraphicsDriverBase::AttachTitle(const TitleInfo& info, IPhysic
   }
   vsync_worker_thread_ = std::move(*thread);
 
-  if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get(); !cache_root.empty()) {
-    REX_TRY_VOID(InitializeShaderStorage(cache_root, title_info_.title_id, false));
-  }
-
   return Ok();
 }
 
@@ -286,6 +282,13 @@ void XenosGraphicsDriverBase::WriteRegister(u32 r, u32 value) {
 }
 
 void XenosGraphicsDriverBase::InitializeRingBuffer(u32 ptr, u32 size_log2) {
+  // Not when the title is attached: the program may prepare the storage from the title's modules,
+  // which are loaded by now.
+  if (const std::filesystem::path cache_root = REX_PATHS().cache_root.Get(); !cache_root.empty()) {
+    if (auto opened = InitializeShaderStorage(cache_root, title_info_.title_id, false); !opened) {
+      REXGPU_WARN("The shader storage is not open: {}", opened.error().message);
+    }
+  }
   command_processor_->InitializeRingBuffer(ptr, size_log2);
 }
 
