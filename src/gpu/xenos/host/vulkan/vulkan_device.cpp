@@ -19,6 +19,7 @@
 #include <rex/logging/log_category.h>
 #include <rex/platform.h>
 #include <rex/string/text.h>
+#include "gpu/xenos/host/vulkan/driver_teardown.h"
 #include "gpu/xenos/host/vulkan/vulkan_device.h"
 #include "gpu/xenos/host/vulkan/vulkan_objects.h"
 #include "gpu/xenos/host/vulkan/vulkan_to_string.h"
@@ -771,9 +772,22 @@ std::unique_ptr<VulkanDevice> VulkanDevice::CreateIfSupported(
 }
 
 VulkanDevice::~VulkanDevice() {
-  if (device_) {
-    vulkan_instance_->GetFunctions().vkDestroyDevice(device_, nullptr);
+  if (!device_) {
+    return;
   }
+#if REX_PLATFORM_WIN32
+  constexpr bool kIsWindows = true;
+#else
+  constexpr bool kIsWindows = false;
+#endif
+  if (!CanDestroyDevice(kIsWindows, properties_.vendorID)) {
+    REXUI_INFO(
+        "Leaving the Vulkan device to the end of the process: this driver crashes when it is "
+        "destroyed");
+    vulkan_instance_->KeepUntilProcessExit();
+    return;
+  }
+  vulkan_instance_->GetFunctions().vkDestroyDevice(device_, nullptr);
 }
 
 VulkanDevice::VulkanDevice(Key, const VulkanInstance* const vulkan_instance,

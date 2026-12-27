@@ -136,6 +136,10 @@ class VulkanInstance : public rex::NonCopyable {
 
   void EnumeratePhysicalDevices(std::vector<VkPhysicalDevice>& physical_devices_out) const;
 
+  /** Leaves the instance and the loader alone on destruction, for a device that was not destroyed.
+   */
+  void KeepUntilProcessExit() const { keep_until_process_exit_ = true; }
+
  private:
   std::unique_ptr<RenderDocAPI> renderdoc_api_;
 
@@ -148,6 +152,8 @@ class VulkanInstance : public rex::NonCopyable {
   Extensions extensions_;
 
   VkInstance instance_ = nullptr;
+
+  mutable bool keep_until_process_exit_ = false;
 
   static VkBool32 DebugUtilsMessengerCallback(
       VkDebugUtilsMessageSeverityFlagBitsEXT message_severity,

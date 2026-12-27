@@ -471,6 +471,13 @@ std::unique_ptr<VulkanInstance> VulkanInstance::Create(const bool with_surface,
 }
 
 VulkanInstance::~VulkanInstance() {
+  if (keep_until_process_exit_) {
+    // A device of the instance still exists, so neither the instance nor the driver may go. The
+    // process ends with them.
+    static_cast<void>(new rex::platform::DynamicLibrary(std::move(loader_)));
+    return;
+  }
+
   if (instance_) {
     if (debug_utils_messenger_ != VK_NULL_HANDLE) {
       functions_.vkDestroyDebugUtilsMessengerEXT(instance_, debug_utils_messenger_, nullptr);
